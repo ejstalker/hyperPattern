@@ -25,7 +25,6 @@ export function migrateProjectV2ToV3(raw: ProjectDocument): ProjectDocument {
     node.cmScale = view.cmScale;
     node.viewX = view.viewX;
     node.viewY = view.viewY;
-    node.clip = true;
     if (pattern?.pieces.length) scales.push(view.cmScale);
   }
 

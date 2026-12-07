@@ -130,7 +130,6 @@ import {
   CONTAINER_PADDING_CM,
   canvasAtCm,
   canvasCmScale,
-  containerClips,
   containerShowsDisplay,
   isUnplaced,
   containerView,
@@ -1210,8 +1209,8 @@ export class StudioApp {
         // Restoring history: keep the zoom/pan the user is looking through, and
         // cook again — the stack or the geometry may be what changed.
         if (pattern && editor) this.syncEditorDisplay(node.id);
-        // The frame's own settings are document data too — an undone clip or view
-        // mode has to reach the frame, not just the node's copy of it.
+        // The frame's own settings are document data too — an undone view mode
+        // has to reach the frame, not just the node's copy of it.
         this.syncContainer(node);
         continue;
       }
@@ -5427,7 +5426,7 @@ export class StudioApp {
       // Clipping is a property of the container as it sits on the board: it is
       // how a window onto a pattern behaves next to its neighbours. Opened up,
       // the container *is* the workspace, so its frame must not cut the view.
-      clip: expanded ? false : containerClips(node),
+      clip: !expanded,
       locked: !expanded,
       // On the board the page's grid is behind the frame and shows through it, so
       // the frame must not draw a second one; opened up, it has to draw its own.
@@ -5456,18 +5455,11 @@ export class StudioApp {
   }
 
   /**
-   * A container that does not clip is allowed to draw outside itself, so it
-   * paints above the frames it spills onto — otherwise its work would vanish
-   * under whichever neighbour happened to be stacked next.
+   * A group is the ground the board stands on: it always paints behind every
+   * other node, however its own layer number reads.
    */
   private nodeZIndex(node: CanvasNode): number {
-    // A group is the ground the board stands on: it always paints behind every
-    // other node, however its own layer number reads, and its own order among
-    // groups is all its z-index is used for.
-    if (isGroup(node)) return node.zIndex - 1000;
-    return node.type === 'patternFrame' && !containerClips(node)
-      ? node.zIndex + 1000
-      : node.zIndex;
+    return isGroup(node) ? node.zIndex - 1000 : node.zIndex;
   }
 
   /** Push a container's frame settings at its editor and the node element. */
@@ -5475,7 +5467,6 @@ export class StudioApp {
     // A node being mounted is not in the board yet, so the caller can hand over
     // the element it just built rather than have us look for it.
     const el = hostEl ?? this.findNodeEl(node.id);
-    el?.classList.toggle('is-unclipped', !containerClips(node));
     // Split view hoists the pattern's chrome to the top of the overlay, so the
     // frame's own buttons are not inside the node element any more.
     const chromeHost =
@@ -5485,15 +5476,6 @@ export class StudioApp {
           ? this.splitView.chrome
           : el;
     const displayOn = containerShowsDisplay(node);
-    const clipBtn = chromeHost?.querySelector('.node-clip-btn') as HTMLButtonElement | null;
-    if (clipBtn) {
-      const on = containerClips(node);
-      clipBtn.classList.toggle('is-active', on);
-      clipBtn.setAttribute('aria-pressed', String(on));
-      clipBtn.title = on
-        ? 'Clip contents to the frame (work outside is hidden)'
-        : 'Contents spill past the frame';
-    }
     const viewBtn = chromeHost?.querySelector('.node-viewmode-btn') as HTMLButtonElement | null;
     if (viewBtn) {
       viewBtn.classList.toggle('is-active', displayOn);
@@ -5881,30 +5863,6 @@ export class StudioApp {
     if (node.type === 'patternFrame') {
       const pattern = this.project.patterns.find((p) => p.id === node.patternId)!;
       chrome!.querySelector('.node-title')!.textContent = this.nodeChromeTitle(node);
-      // The frame is the container's own chrome, so the clip toggle lives on it.
-      const clipBtn = document.createElement('button');
-      clipBtn.type = 'button';
-      clipBtn.className = 'node-clip-btn';
-      clipBtn.setAttribute('aria-label', 'Clip contents to frame');
-      clipBtn.innerHTML = `<svg width="13" height="13" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M5.5 2.5h-3v3"/><path d="M10.5 13.5h3v-3"/><rect x="2.5" y="2.5" width="11" height="11" rx="1.5" stroke-dasharray="3 2.5"/></svg>`;
-      clipBtn.addEventListener('click', (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        // The closure's node can be a copy history has since replaced.
-        const frame = this.liveFrame(node.id);
-        if (!frame) return;
-        this.pushUndo();
-        frame.clip = !containerClips(frame);
-        this.syncContainer(frame);
-        this.layoutNodes();
-        this.markDirty();
-        this.setStatus(
-          frame.clip
-            ? 'Clipping contents to the frame — nothing outside it is drawn'
-            : 'Contents spill past the frame — the frame is unchanged'
-        );
-      });
-      chrome!.querySelector('.node-chrome-right')?.prepend(clipBtn);
       // Edit or display: the frame's own view mode. It sits at the far left of
       // the header — it says what the whole view is — and only the full screen
       // header shows it: a frame on the board is always the workbench.
@@ -10216,7 +10174,6 @@ export class StudioApp {
       // with the same breathing room on every side.
       viewX: bounds.min.x - CONTAINER_PADDING_CM,
       viewY: bounds.min.y - CONTAINER_PADDING_CM,
-      clip: true,
     };
     this.project.canvas.nodes.push(node);
     this.mountNode(node);

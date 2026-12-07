@@ -103,11 +103,6 @@ export function containerView(node: PatternFrameNode): ContainerView {
   };
 }
 
-/** Containers clip by default: a frame that shows everything shows nothing. */
-export function containerClips(node: PatternFrameNode): boolean {
-  return node.clip !== false;
-}
-
 /** A container is a workbench unless it was put in display view. */
 export function containerViewMode(node: PatternFrameNode): ContainerViewMode {
   return node.viewMode === 'display' ? 'display' : 'edit';
@@ -460,7 +455,6 @@ export function groupIntoContainer(
     cmScale: scale,
     viewX: 0,
     viewY: 0,
-    clip: true,
   };
   project.canvas.nodes.push(node);
 

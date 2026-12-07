@@ -313,7 +313,6 @@ export function createDefaultProject(): ProjectDocument {
     cmScale: DEFAULT_CANVAS_CM_SCALE,
     viewX: 0,
     viewY: 0,
-    clip: true,
   };
 
   const mesh: MeshDocument = {

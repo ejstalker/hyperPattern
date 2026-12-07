@@ -102,7 +102,6 @@ describe('document version migration', () => {
 
     // 40×50 cm with 8 cm padding is 56×66 cm, and 360×440 letterboxes at 6.4.
     expect(node.cmScale).toBeCloseTo(360 / 56, 6);
-    expect(node.clip).toBe(true);
     const view = { x: node.viewX!, y: node.viewY!, w: 360 / node.cmScale!, h: 440 / node.cmScale! };
     // The frame is centred on the padded work, so the work is still framed.
     expect(view.x + view.w / 2).toBeCloseTo(25, 4);
@@ -140,8 +139,6 @@ describe('document version migration', () => {
     );
     expect(hydrated.canvas.rootPatternId).toBe(project.canvas.rootPatternId);
     expect(hydrated.canvas.draftScale).toBe(project.canvas.draftScale);
-    const hydratedNode = hydrated.canvas.nodes.find((n) => n.type === 'patternFrame');
-    expect(hydratedNode?.type === 'patternFrame' ? hydratedNode.clip : null).toBe(true);
   });
 
   it('upgrades a project stored before containers were introduced', async () => {
@@ -160,7 +157,6 @@ describe('document version migration', () => {
       delete loose.cmScale;
       delete loose.viewX;
       delete loose.viewY;
-      delete loose.clip;
     }
 
     const hydrated = manifestToDocument(
@@ -173,9 +169,8 @@ describe('document version migration', () => {
     const node = hydrated.canvas.nodes.find((n) => n.type === 'patternFrame');
     expect(node?.type).toBe('patternFrame');
     if (node?.type !== 'patternFrame') return;
-    // The frame gets back the view it used to fit, and clips as it did.
+    // The frame gets back the view it used to fit.
     expect(node.cmScale).toBeCloseTo(360 / 56, 6);
-    expect(node.clip).toBe(true);
     expect(hydrated.canvas.rootPatternId).toBeTruthy();
     const piece = hydrated.patterns.find((p) => p.id === 'pattern_a')?.pieces[0];
     expect(piece).toBeTruthy();

@@ -213,7 +213,6 @@ describe('resizing a frame', () => {
       cmScale: 6.5,
       viewX: 0,
       viewY: 0,
-      clip: true,
     };
     const cm = { x: 30, y: 20 };
     const before = containerCanvasAt(node, cm.x, cm.y);
@@ -289,7 +288,6 @@ describe('grouping work into a container', () => {
     expect(node.height).toBeCloseTo((50 + CONTAINER_PADDING_CM * 2) * scale, 9);
     expect(node.cmScale).toBe(scale);
     expect(node.viewX).toBe(0);
-    expect(node.clip).toBe(true);
 
     // The same centimetre point, read through the container, lands on the same
     // canvas pixel it did before the move.
@@ -419,7 +417,6 @@ describe('dragging work between the page and a container', () => {
       cmScale,
       viewX: 4,
       viewY: 6,
-      clip: true,
     };
     project.canvas.nodes.push(node);
     project.patterns.push(emptyPattern('pattern_frame', 'Frame'));

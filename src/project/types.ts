@@ -693,10 +693,11 @@ export type DisplayPlacement = {
  *
  * The pattern owns the work (pieces, seams, modifiers); the node is the frame
  * that looks at it. There is no inner zoom — the frame is a window, so a piece
- * is the same size inside a container as it is on the canvas itself. All four
+ * is the same size inside a container as it is on the canvas itself. The view
  * fields are optional and default to "one canvas unit per centimetre, origin at
- * the frame's top-left corner, clipping on", which is what a container made by
- * hand or by drawing on the canvas gets.
+ * the frame's top-left corner", which is what a container made by hand or by
+ * drawing on the canvas gets. Containers always clip their contents to the
+ * frame.
  */
 export type PatternFrameNode = CanvasNodeBase & {
   type: 'patternFrame';
@@ -706,11 +707,6 @@ export type PatternFrameNode = CanvasNodeBase & {
   /** Centimetre point shown at the frame's top-left corner. */
   viewX?: number;
   viewY?: number;
-  /**
-   * Figma-style "clip contents": hide whatever falls outside the frame without
-   * changing the frame's extent. Off, the work spills over its neighbours.
-   */
-  clip?: boolean;
   /** Edit the pattern in the frame, or show it. Absent means `edit`. */
   viewMode?: ContainerViewMode;
   /**

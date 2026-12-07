@@ -548,11 +548,6 @@ optgroup {
   overflow: hidden;
 }
 
-/* An unclipped container draws past its own edge, so nothing here may hide it. */
-.canvas-node.is-unclipped > .node-body {
-  overflow: visible;
-}
-
 .canvas-node > .node-chrome {
   border-radius: 8px 8px 0 0;
 }
@@ -925,8 +920,8 @@ optgroup {
 }
 
 /* ── Containers ─────────────────────────────────────────────────────────────
-   A 2D container is a frame looking at a pattern's centimetre space. The clip
-   toggle rides in the frame's chrome, next to full screen. */
+   A 2D container is a frame looking at a pattern's centimetre space. It always
+   clips its work to the frame; full screen lifts the frame to draw it all. */
 
 /*
  * On the canvas a frame is not a panel: it has no ground of its own, so the
@@ -1006,8 +1001,12 @@ optgroup {
   left: 0;
 }
 
-.node-clip-btn,
+/*
+ * The edit / display switch belongs to the full screen view of a container: a
+ * frame sitting on the board is always the workbench.
+ */
 .node-viewmode-btn {
+  display: none;
   flex-shrink: 0;
   width: 26px;
   height: 24px;
@@ -1021,41 +1020,18 @@ optgroup {
   cursor: pointer;
 }
 
-.node-clip-btn {
-  display: inline-flex;
-}
-
-/*
- * The edit / display switch belongs to the full screen view of a container: a
- * frame sitting on the board is always the workbench.
- */
-.node-viewmode-btn {
-  display: none;
-}
-
 .node-fullscreen-overlay .node-viewmode-btn {
   display: inline-flex;
 }
 
-.node-clip-btn.is-active,
 .node-viewmode-btn.is-active {
   color: var(--ink);
   border-color: var(--accent);
   background: #454038;
 }
 
-.node-clip-btn:hover,
 .node-viewmode-btn:hover {
   border-color: var(--accent);
-}
-
-/*
- * Unclipped: the frame does not hide what hangs over its edge. Nothing here
- * clips the node anyway — the container's own svg stops hiding its overflow —
- * so this only marks the frame as one you may draw past.
- */
-.canvas-node.is-unclipped {
-  border-style: dashed;
 }
 
 /* The frame an expanded container draws around itself. */
@@ -1159,12 +1135,6 @@ optgroup {
 
 .canvas-node.is-expanded .resize-handle,
 .canvas-node.is-expanded > .node-port {
-  display: none !important;
-}
-
-/* The overlay never clips, so the button that decides whether it does has
-   nothing to say there — clipping is set from the board. */
-.canvas-node.is-expanded .node-clip-btn {
   display: none !important;
 }
 
