@@ -9728,19 +9728,15 @@ export class StudioApp {
     }
   }
 
-  /** What a node's chrome title reads: the kind of thing it is, then its name. */
+  /** What a node's chrome title reads: just the document's name. */
   private nodeChromeTitle(node: CanvasNode): string {
     switch (node.type) {
       case 'patternFrame':
-        return `Container · ${this.nodeLabel(node)}`;
       case 'meshFrame':
-        return `Mesh · ${this.nodeLabel(node)}`;
       case 'transform3d':
-        return `Transform 3D · ${this.nodeLabel(node)}`;
       case 'simViewport':
-        return `Sim · ${this.nodeLabel(node)}`;
       case 'text':
-        return this.textNodeLabel(node);
+        return this.nodeLabel(node);
       default:
         return '';
     }
