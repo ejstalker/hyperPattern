@@ -41,7 +41,9 @@ If you see “WebGPU is not supported,” update the browser and confirm WebGPU 
 - Pan the board (Alt-drag empty space) · zoom with ⌘/Ctrl-wheel
 - **Right-click empty canvas** to add a node — **New pattern** (a 2D container/frame), **New drape** (3D), a **Note**, or an **Image reference…** — and it lands where you clicked. Right-click a panel on the page instead for the piece menu, which is where **Put selection in container** lives
 - Wire **pattern → remesh → transform → drape**; wires show assignments
-- Save / load / import projects from the **Projects** modal · undo / redo (⌘Z / ⌘⇧Z)
+- **Save** and **New project** sit at the top of the hamburger menu; below them **Recent projects** cascades into the saved projects and **Projects…** opens the full project library · undo / redo (⌘Z / ⌘⇧Z)
+- The **first project** in a fresh studio opens with one empty 2D pattern container and one 3D drape already wired to it. The remesh and transform stages live inside the drape, so the board shows the two containers and nothing else; the drape stays empty until the first panel is drawn
+- **New project** starts as an independent copy of the project in front of you (`Name copy`, then `Name copy 2`, …), carrying its patterns, meshes, arrangements, drapes and cameras into the new file
 - Image refs (the **Image reference…** menu entry, paste, or drop) are stored with the project, so they come back on reload. An image whose stored bytes are gone shows a **Re-link image…** button on the node
 - **Drag on empty canvas** to rectangle-select: the rectangle takes the nodes it crosses *and* the page's own points and panels, so one drag can pick up a container and the work beside it. Shift adds to the selection, ⌘/Ctrl-drag takes whole panels where a plain drag takes points
 - **⌘C / ⌘V** copy and paste. On the board the copy takes the selected nodes and everything they need to work — a container's pattern, a drape's hidden remesh / transform, an image's bytes — so it can be pasted into **another project** and still be the same work; ids are re-minted, so pasting twice gives two independent copies. Inside a container (or on the page) the copy takes the picked pieces, seams between them included. The clipboard travels as text, so a copy survives a reload and can go to another window
@@ -146,9 +148,26 @@ If you see “WebGPU is not supported,” update the browser and confirm WebGPU 
   ships with Silk, Linen and Wool, each with two variants, and persists in `localStorage` beside the
   scene materials.
 - A piece's fabric variant is `PatternPiece.fabricId`; it survives copies, mirrors, cuts and the
-  project file. The **Fabric** tool (key **F** in 2D, the Fabric button in either 3D viewport) picks
-  whole pieces and shows a palette ribbon; picking a variant applies it to every picked piece, and
-  with several pieces picked the ribbon lists each one so they can be given different variants.
+  project file. The **Fabric** tool (key **F** in 2D, the Fabric button in either 3D viewport) has
+  three workflows, chosen in the top-left ribbon:
+  - **Single fabric** — a quick row along the bottom centre; choosing a variant gives it to every
+    piece in the garment. The row shows the options that fit (up to four) and **More…** opens the
+    full vertical list above the bar, every row carrying its colour circle.
+  - **Pattern piece** — pick one or more pieces, then choose the variant from the bottom-centre
+    quick row; the choice applies to the picked pieces. With nothing picked the row shows the
+    count and the fabric the whole garment currently shares, so a Single fabric choice stays
+    visible after switching modes.
+  - **Visualize fabric pieces** — draw, move and scale fabric-piece rectangles over the pattern. Clicking a
+    rectangle selects it and the bottom quick row assigns its fabric; every piece at least half inside
+    a rectangle takes that rectangle's fabric (the one drawn on top wins a tie), while pieces outside
+    keep their existing assignment. Dragging or deleting a rectangle lets go of the pieces it painted
+    unless another rectangle still covers them. The 3D Fabric button is hidden in this mode.
+  All three 2D bars share the quick row: the active fabric leads, the next few fill the remaining
+  space, and **More…** lists the whole library. The 3D Fabric button's menu hangs under the button as
+  a single-column list; in **Single fabric** it applies to all pieces, and in **Pattern piece** to the
+  picked ones, with per-piece rows when several are picked. `PatternDocument.fabricMode` and
+  `fabricRegions` are saved with the pattern; region boxes are pattern centimetres, and their fabrics
+  are written onto the covered pieces (`fabricId`).
 - Physics are baked once per build: `buildClothTopology` writes a mass multiplier per particle and a
   stiffness multiplier per stretch/bend constraint from the piece's fabric. Changing an assignment
   calls `applyFabricPhysics`, which re-bakes masses and spring constants in place on both the CPU and
@@ -162,6 +181,9 @@ If you see “WebGPU is not supported,” update the browser and confirm WebGPU 
 - The mode, HDRI, blur, exposure, tonemapping and materials persist per browser (`localStorage`) and
   apply to every 3D viewport; a new viewport opens in **PBR**, the app's default look, or in whatever
   mode you last chose.
+
+### Fullscreen
+- The **2D / 3D chips** pick the run to look at, centred in the header, with the view's title on the left. Click the title to rename what it names — a container, remesh, transform or drape — in place: Enter or a click elsewhere keeps it, Escape puts the old name back.
 
 ### Split view (2D + 3D at once)
 - Open any stage fullscreen and click the **split toggle** between the *Pattern* and *Remesh* chips: the pattern editor fills the left pane and a 3D stage the right.
@@ -217,6 +239,7 @@ If you see “WebGPU is not supported,” update the browser and confirm WebGPU 
 | Bridge a bay within one piece | **M** → **Bridge**: click an edge on one side of a bay or notch and the edge across it — both on the same piece — then **Bridge pieces** (or Enter): the bay is filled and closed off with one straight edge, and the walls and the far side of it go interior |
 | Bridge a run of edges (many to many) | **M** → **Bridge** → **Many : many**: pick as many edges as you like on the first piece, then **Confirm edges →** (or Enter) and pick the run they bridge to · the button turns round to **← First side** once the picking has crossed over · a click on a boundary the two pieces share counts for the side being worked on, exactly as it does for a join |
 | Split 2D + 3D | Split toggle between the Pattern and Remesh chips (fullscreen) |
+| Rename the fullscreen view | Click its title at the left of the header · Enter or a click elsewhere keeps it · Esc puts the old name back |
 | Aim a seam's direction | **S** → **1:1** / **Many : many**: hover/click the half of the edge to read from (2D + 3D) |
 | Preview the stitches | With one edge picked, hover a partner (2D + 3D) — dashed lines show the pairing |
 | Reverse / delete a seam | Right-click a sewn edge (Sew edges on) → popover |
@@ -225,7 +248,7 @@ If you see “WebGPU is not supported,” update the browser and confirm WebGPU 
 | Pick an HDRI / blur it / set exposure / pick a tonemapper | Shading panel (caret next to the shading button) |
 | Set material colour / roughness / metallic | Shading panel → Materials |
 | Edit the global fabric library (types, physics, variants, textures) | Hamburger menu → **Fabrics…** |
-| Assign a fabric to pieces | **F** (2D) or the **Fabric** button (3D) → pick pieces → pick a variant in the ribbon; with several picked, use each piece's row for different variants |
+| Assign a fabric to pieces | **F** (2D): **Single fabric** → pick one from the bottom quick row · **Pattern piece** → pick pieces, then a variant in the quick row · **Visualize fabric pieces** → drag fabric rectangles, select one, then pick its variant · **More…** opens the full list in every mode · 3D **Fabric** button opens the same choices as a list under it |
 | Exit fullscreen | Esc or ✕ |
 
 Pattern viewport: ⌘/Ctrl-wheel (or a plain wheel, or a trackpad scroll) zooms the pattern, the **Zoom** button types an exact percent of the default framing (or steps it 1% at a time), and **Fit to pattern** frames the work; Alt-drag pans inside the editor. **Lock zoom**, in the zoom popover, holds the level where it is — the wheel and the zoom controls stop moving it, while panning stays free.
@@ -311,7 +334,7 @@ npm run preview   # preview the build
 ## Notes
 
 - Canonical units are **centimeters**; the **Units** button on the toolbar opens a popover to switch the display to inches. The change is document data, so every canvas follows it and the project file records it.
-- The studio toolbar is icons only: **New**, **Projects**, project name, **Undo / Redo**, **Avatars** (the person icon), **Units**. Each carries its label as a tooltip. Nodes are added from the canvas — right-click empty board.
+- The studio toolbar is the hamburger menu and the project's name. The menu carries **Save**, **New project**, **Recent projects** (a cascading submenu), **Projects…**, undo / redo, **Avatars**, **Fabrics** and display units. The caret beside the name is the file menu: rename, save, new and open recent. Nodes are added from the canvas — right-click empty board.
 - A boarded node draws its title and **⛶** over the top of its own viewport rather than in a bar above it, so the preview gets the whole rectangle. The strip between them is transparent: dragging a node on the board is done by its title chip, and a gesture in that top band still reaches the viewport underneath. Both keep their size on screen however far the board is zoomed.
 - A **Note** has no bar at all. It is a rectangle of text you can type in, and it is dragged by the **12px border** around it — an invisible band inside the note's edge, sized on screen so it stays 12px however far you are zoomed out (and gives way to a quarter of the note when the whole note is smaller than that, so there is always somewhere to type). A press in the middle of a note lands in the text, where the caret belongs; a press within 12px of the edge picks the note up, so a drag on the border moves it and ⌫ deletes it
 - Loading a **custom avatar model** (your own OBJ / SDF) is off the toolbar for now; avatars come from **Avatars** (measurements → generated model).

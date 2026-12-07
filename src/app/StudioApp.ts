@@ -1,5 +1,6 @@
 import {
   createDefaultProject,
+  copyProjectAsNew,
   uid,
   DEFAULT_SIM_PARAMS,
   rectPiece,
@@ -713,6 +714,8 @@ export class StudioApp {
   private board: HTMLElement;
   private wiresSvg: SVGSVGElement;
   private toolbar: HTMLElement;
+  /** Guards the async recent-projects list against a newer open/refresh. */
+  private recentProjectsToken = 0;
   private studioBody: HTMLElement;
   private inspector: HTMLElement;
   private toastEl: HTMLElement;
@@ -1966,6 +1969,16 @@ export class StudioApp {
     );
   }
 
+  /**
+   * The fabric workflow (mode, regions or the assignments those wrote) changed.
+   * Assignments do not move geometry, so the meshes are left alone: the palettes
+   * follow, and every cloth re-bakes its physics in place.
+   */
+  private fabricLayoutChanged(): void {
+    this.markDirty();
+    this.refreshFabricsEverywhere();
+  }
+
   /** Repaint every palette and re-bake every cloth after the library changed. */
   private refreshFabricsEverywhere(applyPhysics = true): void {
     // A variant deleted from the library leaves its pieces on the drape's own
@@ -1975,6 +1988,12 @@ export class StudioApp {
       for (const piece of pattern.pieces) {
         if (piece.fabricId && !this.fabrics.hasVariant(piece.fabricId)) {
           delete piece.fabricId;
+          pruned = true;
+        }
+      }
+      for (const region of pattern.fabricRegions ?? []) {
+        if (region.fabricId && !this.fabrics.hasVariant(region.fabricId)) {
+          region.fabricId = null;
           pruned = true;
         }
       }
@@ -2180,15 +2199,33 @@ export class StudioApp {
 
   private startNewProject(): void {
     void (async () => {
-      const project = ensureVisibleConnections(createDefaultProject());
+      // A new file is a copy of the one in front of you: the current patterns,
+      // meshes, arrangements, drapes and cameras come with it, and the copy is
+      // independent from the project it was made from.
+      this.persistSimStates();
+      const name = await this.nextProjectCopyName(this.project.name);
+      const project = ensureVisibleConnections(copyProjectAsNew(this.project, name));
       const { write } = await saveProjectToLibrary(project);
       this.switchToProject(project);
       if (!write.ok) {
         this.setStatus(write.error ?? 'New project started, but local save failed');
       } else {
-        this.setStatus('New project started');
+        this.setStatus(`Started “${project.name}” from the current project`);
       }
     })();
+  }
+
+  /** `Name copy`, then `Name copy 2`, … so a clone never hides the original. */
+  private async nextProjectCopyName(base: string): Promise<string> {
+    const saved = await listSavedProjects().catch(() => []);
+    const names = new Set(saved.map((project) => project.name));
+    let name = `${base} copy`;
+    let n = 2;
+    while (names.has(name)) {
+      name = `${base} copy ${n}`;
+      n++;
+    }
+    return name;
   }
 
   private openProjectsModal(): void {
@@ -2467,6 +2504,18 @@ export class StudioApp {
         <div class="doc-popover" hidden role="menu" aria-label="File"></div>
       </div>
       <div class="toolbar-popover app-menu" id="appMenu" hidden role="menu" aria-label="Application">
+        <button type="button" data-act="save" role="menuitem">Save<span class="app-menu-key">⌘S</span></button>
+        <button type="button" data-act="new" role="menuitem">New project</button>
+        <div class="app-menu-sep"></div>
+        <div class="app-menu-recent" data-recent-row>
+          <button type="button" data-recent-toggle role="menuitem" aria-haspopup="menu" aria-expanded="false">
+            <span>Recent projects</span>
+            <span class="app-menu-caret" aria-hidden="true">▸</span>
+          </button>
+          <div class="toolbar-popover app-submenu" data-recent-list hidden role="menu" aria-label="Recent projects"></div>
+        </div>
+        <button type="button" data-act="projects" role="menuitem">Projects…</button>
+        <div class="app-menu-sep"></div>
         <button type="button" data-act="undo" role="menuitem" disabled>Undo<span class="app-menu-key">⌘Z</span></button>
         <button type="button" data-act="redo" role="menuitem" disabled>Redo<span class="app-menu-key">⇧⌘Z</span></button>
         <div class="app-menu-sep"></div>
@@ -2493,6 +2542,7 @@ export class StudioApp {
       void this.onToolbar(btn.dataset.act!);
     });
     this.bindAppMenu();
+    this.bindRecentProjectsMenu();
     this.bindDocMenu();
     this.bindDocMenuDismiss();
     this.bindTitleRename();
@@ -2521,6 +2571,92 @@ export class StudioApp {
     return this.toolbar.querySelector('.app-menu') as HTMLElement | null;
   }
 
+  /**
+   * The hamburger's Recent projects row cascades into the saved projects,
+   * newest first. The list is fetched when the menu opens, because projects are
+   * saved from several places (autosave, the projects modal, an import) and a
+   * cached list would go stale the moment one of them ran.
+   */
+  private bindRecentProjectsMenu(): void {
+    const menu = this.appMenu();
+    const row = menu?.querySelector('[data-recent-row]') as HTMLElement | null;
+    const toggle = row?.querySelector('[data-recent-toggle]') as HTMLButtonElement | null;
+    const list = row?.querySelector('[data-recent-list]') as HTMLElement | null;
+    if (!menu || !row || !toggle || !list) return;
+
+    toggle.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const open = !row.classList.contains('is-open');
+      row.classList.toggle('is-open', open);
+      toggle.setAttribute('aria-expanded', String(open));
+      if (open) void this.refreshRecentProjects();
+    });
+    row.addEventListener('pointerleave', () => {
+      row.classList.remove('is-open');
+      toggle.setAttribute('aria-expanded', 'false');
+    });
+    list.addEventListener('click', (e) => {
+      const btn = (e.target as HTMLElement).closest(
+        'button[data-recent-project-id]'
+      ) as HTMLButtonElement | null;
+      if (!btn) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const projectId = btn.dataset.recentProjectId ?? '';
+      this.setAppMenuOpen(false);
+      if (!projectId || projectId === this.project.id) return;
+      void this.openSavedProject(projectId);
+    });
+    list.addEventListener('pointerdown', (e) => e.stopPropagation());
+  }
+
+  private async refreshRecentProjects(): Promise<void> {
+    const list = this.toolbar.querySelector('[data-recent-list]') as HTMLElement | null;
+    if (!list) return;
+    const token = ++this.recentProjectsToken;
+    list.hidden = false;
+    list.innerHTML = '<span class="app-menu-note">Loading recent projects…</span>';
+    let saved: Awaited<ReturnType<typeof listSavedProjects>> = [];
+    try {
+      saved = await listSavedProjects();
+    } catch {
+      saved = [];
+    }
+    if (token !== this.recentProjectsToken) return;
+    const recent = [...saved]
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .slice(0, DOC_MENU_RECENT);
+    if (recent.length === 0) {
+      list.innerHTML = '<span class="app-menu-note">No saved projects yet</span>';
+      return;
+    }
+    list.innerHTML = recent
+      .map((project) => {
+        const current = project.id === this.project.id;
+        return `<button type="button" role="menuitem" data-recent-project-id="${
+          project.id
+        }"${current ? ' class="is-current"' : ''}>
+          <span class="doc-name">${this.escapeHtml(project.name)}</span>
+          <span class="app-menu-key">${current ? 'Current' : shortProjectDate(project.updatedAt)}</span>
+        </button>`;
+      })
+      .join('');
+  }
+
+  /** Open one saved project from a menu row. */
+  private async openSavedProject(projectId: string): Promise<void> {
+    const project = await getSavedProject(projectId);
+    if (!project) {
+      this.setStatus('Could not open that project');
+      return;
+    }
+    // The overlay belongs to a node of the project we are leaving.
+    this.closeNodeFullscreen();
+    this.switchToProject(project);
+    this.setStatus(`Loaded “${project.name}”`);
+  }
+
   private setAppMenuOpen(open: boolean): void {
     const menu = this.appMenu();
     const toggle = this.toolbar.querySelector('button[data-act="menu"]') as HTMLButtonElement | null;
@@ -2528,6 +2664,16 @@ export class StudioApp {
     menu.hidden = !open;
     toggle.setAttribute('aria-expanded', String(open));
     toggle.classList.toggle('is-open', open);
+    const recentRow = menu.querySelector('[data-recent-row]') as HTMLElement | null;
+    const recentToggle = recentRow?.querySelector(
+      '[data-recent-toggle]'
+    ) as HTMLButtonElement | null;
+    if (!open) {
+      recentRow?.classList.remove('is-open');
+      recentToggle?.setAttribute('aria-expanded', 'false');
+    } else {
+      void this.refreshRecentProjects();
+    }
   }
 
   /**
@@ -3181,6 +3327,7 @@ export class StudioApp {
       onPiecesDropped: (drop) => this.handOverDroppedPieces(null, drop),
       getFabrics: () => this.fabrics,
       onAssignFabric: (pieceIds, fabricId) => this.assignFabricToPieces(pieceIds, fabricId),
+      onFabricChange: () => this.fabricLayoutChanged(),
     });
     this.canvasSurface = host;
     this.syncCanvasSurfaceView();
@@ -4044,6 +4191,62 @@ export class StudioApp {
   }
 
   /**
+   * Rename the document behind a node from its chrome title, in place.
+   *
+   * The title becomes a field where it sits, the way the project name does;
+   * Enter or a click elsewhere keeps it and Escape puts the old name back. Only
+   * the fullscreen header offers this — on the board the title is a drag handle.
+   */
+  private beginNodeTitleRename(nodeId: string, title: HTMLElement): void {
+    if (title.dataset.editing) return;
+    const node = this.canvasNode(nodeId);
+    const name = node ? this.nodeEditableName(node) : null;
+    if (!node || name === null) return;
+
+    const before = title.textContent ?? '';
+    title.dataset.editing = 'true';
+    const input = document.createElement('input');
+    input.className = 'node-title-input';
+    input.value = name;
+    input.setAttribute('aria-label', 'Name');
+    input.spellcheck = false;
+    // The field takes the title's width, so the chips beside it do not jump.
+    input.style.width = `${Math.max(
+      90,
+      Math.min(320, Math.round(title.getBoundingClientRect().width))
+    )}px`;
+    title.hidden = true;
+    title.after(input);
+    input.focus();
+    input.select();
+
+    let done = false;
+    const finish = (commit: boolean): void => {
+      if (done) return;
+      done = true;
+      const raw = input.value;
+      input.remove();
+      delete title.dataset.editing;
+      title.hidden = false;
+      if (commit) this.renameNodeDocument(nodeId, raw);
+      const live = this.canvasNode(nodeId);
+      title.textContent = live ? this.nodeChromeTitle(live) : before;
+    };
+    input.addEventListener('pointerdown', (e) => e.stopPropagation());
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        finish(true);
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        finish(false);
+      }
+    });
+    input.addEventListener('blur', () => finish(true));
+  }
+
+  /**
    * The file menu beside the fullscreen title.
    *
    * It sits there rather than in the hamburger because it acts on the document
@@ -4079,14 +4282,7 @@ export class StudioApp {
       } else if (act === 'projects') {
         this.openProjectsModal();
       } else if (act === 'open' && projectId) {
-        void (async () => {
-          const project = await getSavedProject(projectId);
-          if (!project) return;
-          // The overlay belongs to a node of the project we are leaving.
-          this.closeNodeFullscreen();
-          this.switchToProject(project);
-          this.setStatus(`Loaded “${project.name}”`);
-        })();
+        void this.openSavedProject(projectId);
       }
     });
     popover.addEventListener('change', (e) => {
@@ -4182,21 +4378,46 @@ export class StudioApp {
     });
   }
 
+  /**
+   * The title beside the fullscreen chips: always on show there, because it says
+   * which view the header belongs to. For a node backed by a document it is also
+   * the rename field — the same click-and-type the project name offers.
+   */
+  private showFullscreenTitle(title: HTMLElement | null, nodeId: string): void {
+    if (!title) return;
+    const node = this.canvasNode(nodeId);
+    const renamable = !!node && this.nodeEditableName(node) !== null;
+    title.classList.toggle('is-renamable', renamable);
+    if (renamable) {
+      title.title = 'Click to rename';
+      title.tabIndex = 0;
+      title.setAttribute('role', 'button');
+    } else {
+      title.removeAttribute('title');
+      title.removeAttribute('tabindex');
+      title.removeAttribute('role');
+    }
+    // While a field stands in its place the title stays hidden underneath.
+    if (!title.dataset.editing) title.hidden = false;
+  }
+
   private syncFullscreenTabs(el: HTMLElement, activeId: string): void {
     const chrome = el.querySelector('.node-chrome');
     const title = el.querySelector('.node-title') as HTMLElement | null;
     const tabs = el.querySelector('.node-fullscreen-tabs') as HTMLElement | null;
     if (!chrome || !tabs) return;
 
+    // The title rides beside the chips rather than disappearing behind them: it
+    // names what the header belongs to, and is where that name is changed.
+    this.showFullscreenTitle(title, activeId);
+
     const pipeline = this.pipelineNodesFor(activeId);
     if (pipeline.length < 2) {
       tabs.hidden = true;
       tabs.innerHTML = '';
-      if (title) title.hidden = false;
       return;
     }
 
-    if (title) title.hidden = true;
     tabs.hidden = false;
     // Two chips rather than one per node: the run is two things you look at — the
     // pattern, and the drape it becomes — so the stages in between hang off the
@@ -4422,7 +4643,16 @@ export class StudioApp {
   private clearFullscreenTabs(el: HTMLElement): void {
     const title = el.querySelector('.node-title') as HTMLElement | null;
     const tabs = el.querySelector('.node-fullscreen-tabs') as HTMLElement | null;
-    if (title) title.hidden = false;
+    if (title) {
+      // A rename left open on the way out gives way to the title again.
+      el.querySelector('.node-title-input')?.remove();
+      delete title.dataset.editing;
+      title.hidden = false;
+      title.classList.remove('is-renamable');
+      title.removeAttribute('title');
+      title.removeAttribute('tabindex');
+      title.removeAttribute('role');
+    }
     if (tabs) {
       tabs.hidden = true;
       tabs.innerHTML = '';
@@ -4715,7 +4945,7 @@ export class StudioApp {
     const tabs = split.chrome.querySelector('.node-fullscreen-tabs') as HTMLElement | null;
     if (!tabs) return;
     const title = split.chrome.querySelector('.node-title') as HTMLElement | null;
-    if (title) title.hidden = true;
+    this.showFullscreenTitle(title, split.patternNodeId);
     tabs.hidden = false;
     const pipeline = this.splitPipeline();
     tabs.innerHTML = this.fullscreenChipsHtml(
@@ -5554,7 +5784,9 @@ export class StudioApp {
       // actions float at the bottom middle of the viewport (see
       // `viewportActions`) so the top-right stays a single X.
       chrome.innerHTML = `
-        <span class="node-title"></span>
+        <div class="node-chrome-left">
+          <span class="node-title"></span>
+        </div>
         <div class="node-fullscreen-tabs" hidden role="tablist"></div>
         <div class="node-chrome-right">
           <button type="button" class="node-expand-btn" title="Open full screen" aria-label="Open full screen">⛶</button>
@@ -5565,6 +5797,20 @@ export class StudioApp {
         e.preventDefault();
         e.stopPropagation();
         this.openNodeFullscreen(node.id);
+      });
+      const titleEl = chrome.querySelector('.node-title') as HTMLElement | null;
+      titleEl?.addEventListener('click', (e) => {
+        if (this.expandedNodeId !== node.id) return;
+        e.preventDefault();
+        e.stopPropagation();
+        this.beginNodeTitleRename(node.id, titleEl);
+      });
+      titleEl?.addEventListener('keydown', (e) => {
+        if (e.key !== 'Enter' && e.key !== ' ') return;
+        if (!titleEl.classList.contains('is-renamable')) return;
+        e.preventDefault();
+        e.stopPropagation();
+        this.beginNodeTitleRename(node.id, titleEl);
       });
       chrome.addEventListener('pointerdown', (e) => {
         if ((e.target as HTMLElement).closest('button')) return;
@@ -5634,7 +5880,7 @@ export class StudioApp {
 
     if (node.type === 'patternFrame') {
       const pattern = this.project.patterns.find((p) => p.id === node.patternId)!;
-      chrome!.querySelector('.node-title')!.textContent = `Container · ${pattern.name}`;
+      chrome!.querySelector('.node-title')!.textContent = this.nodeChromeTitle(node);
       // The frame is the container's own chrome, so the clip toggle lives on it.
       const clipBtn = document.createElement('button');
       clipBtn.type = 'button';
@@ -5685,7 +5931,7 @@ export class StudioApp {
             : 'Edit view — points, seams and the tools to change them'
         );
       });
-      chrome!.prepend(viewBtn);
+      chrome!.querySelector('.node-chrome-left')?.prepend(viewBtn);
       this.syncContainer(node, el);
       // The modifier stack's panel sits to the left of the canvas when it is open.
       const panel = document.createElement('aside');
@@ -5718,6 +5964,7 @@ export class StudioApp {
         onTextSelectionChange: () => this.syncTextStyleBar(),
         getFabrics: () => this.fabrics,
         onAssignFabric: (pieceIds, fabricId) => this.assignFabricToPieces(pieceIds, fabricId),
+        onFabricChange: () => this.fabricLayoutChanged(),
         // Groups are drafting structure, like rulers: they are saved and listed in
         // the 2D chip, and they never invalidate a mesh of their own.
         onGroupChange: () => {
@@ -5753,7 +6000,7 @@ export class StudioApp {
       this.syncEditorDisplay(node.id);
     } else if (node.type === 'meshFrame') {
       const mesh = this.project.meshes.find((m) => m.id === node.meshId)!;
-      chrome!.querySelector('.node-title')!.textContent = `Mesh · ${mesh.name}`;
+      chrome!.querySelector('.node-title')!.textContent = this.nodeChromeTitle(node);
       const actions = this.viewportActions(body);
       actions.innerHTML = `<button type="button" data-mesh="remesh">Remesh</button>`;
       actions.addEventListener('click', () => this.remesh(mesh.id));
@@ -5793,7 +6040,7 @@ export class StudioApp {
       this.meshPreviews.set(node.id, preview);
     } else if (node.type === 'simViewport') {
       const sim = this.project.sims.find((s) => s.id === node.simId)!;
-      chrome!.querySelector('.node-title')!.textContent = `Sim · ${sim.name}`;
+      chrome!.querySelector('.node-title')!.textContent = this.nodeChromeTitle(node);
       const actions = this.viewportActions(body);
       const strainOn = this.simRuntimes.get(sim.id)?.isStrainMapEnabled() ?? false;
       actions.innerHTML = `
@@ -5817,7 +6064,7 @@ export class StudioApp {
       (el as HTMLElement & { _simHost?: HTMLElement })._simHost = body;
     } else if (node.type === 'transform3d') {
       const transform = this.project.transforms.find((t) => t.id === node.transformId)!;
-      chrome!.querySelector('.node-title')!.textContent = `Transform 3D · ${transform.name}`;
+      chrome!.querySelector('.node-title')!.textContent = this.nodeChromeTitle(node);
       const actions = this.viewportActions(body);
       actions.innerHTML = `
         <button type="button" data-transform="reset">Reset layout</button>
@@ -5882,7 +6129,7 @@ export class StudioApp {
       // board (see `mountGroupLabel`), because the frame has to paint behind
       // every node and its label has to paint over every node.
     } else if (node.type === 'text') {
-      chrome!.querySelector('.node-title')!.textContent = this.textNodeLabel(node);
+      chrome!.querySelector('.node-title')!.textContent = this.nodeChromeTitle(node);
       const content = document.createElement('div');
       content.className = 'node-text-content';
       content.contentEditable = 'true';
@@ -5894,7 +6141,7 @@ export class StudioApp {
       content.addEventListener('input', () => {
         node.text = content.textContent ?? '';
         this.fitTextNode(node, content);
-        chrome!.querySelector('.node-title')!.textContent = this.textNodeLabel(node);
+        chrome!.querySelector('.node-title')!.textContent = this.nodeChromeTitle(node);
         this.syncTextStyleBar();
         this.markDirty();
       });
@@ -8214,7 +8461,7 @@ export class StudioApp {
     this.syncTextStyleBar();
     const node = this.project.canvas.nodes.find((n) => n.id === this.selectedNodeId);
     if (!node) {
-      this.inspector.innerHTML = `<h3>Inspector</h3><p class="muted">Drag an output port to a compatible input to reconnect nodes. Middle-drag (or Alt-drag) board to pan · scroll wheel to zoom. Shift- or ⌘/Ctrl-click a node, or ⌘/Ctrl-drag the board, to select several at once, then ⌘/Ctrl+D to duplicate the whole set — links between the copies stay between the copies. ⌫ / Delete removes the selection.<br/>Transform 3D: arrange pieces before draping — no simulation. Drag fabric to move · Shift-click pieces to multi-select (drag or rotate the group around their shared pivot) · empty drag to orbit · Shift-drag empty space to raise/lower orbit · Move/Rotate toggle · R = 90° local X · Snap to quadrant reveals the two 2 × 8 grids: click a piece, then click a cell to centre it there · Fabric opens a palette of the studio's fabrics for the picked pieces · wheel zoom.<br/>Sim: drag fabric to move · Shift-click to multi-select · Play to simulate drape · Draw pattern points shows the pattern's anchor points on the fabric — click one to edit it in a small overlay (Cancel/Apply above it; Apply remeshes and rebuilds the drape) · Fabric opens a palette of the studio's fabrics for the picked pieces.</p>`;
+      this.inspector.innerHTML = `<h3>Inspector</h3><p class="muted">Drag an output port to a compatible input to reconnect nodes. Middle-drag (or Alt-drag) board to pan · scroll wheel to zoom. Shift- or ⌘/Ctrl-click a node, or ⌘/Ctrl-drag the board, to select several at once, then ⌘/Ctrl+D to duplicate the whole set — links between the copies stay between the copies. ⌫ / Delete removes the selection.<br/>Transform 3D: arrange pieces before draping — no simulation. Drag fabric to move · Shift-click pieces to multi-select (drag or rotate the group around their shared pivot) · empty drag to orbit · Shift-drag empty space to raise/lower orbit · Move/Rotate toggle · R = 90° local X · Snap to quadrant reveals the two 2 × 8 grids: click a piece, then click a cell to centre it there · Fabric opens the studio's fabric list under the button, for the picked pieces. · wheel zoom.<br/>Sim: drag fabric to move · Shift-click to multi-select · Play to simulate drape · Draw pattern points shows the pattern's anchor points on the fabric — click one to edit it in a small overlay (Cancel/Apply above it; Apply remeshes and rebuilds the drape) · Fabric opens the studio's fabric list under the button, for the picked pieces.</p>`;
       this.decorateInspector();
       return;
     }
@@ -8867,7 +9114,7 @@ export class StudioApp {
         <p class="muted">${
           display
             ? 'Display view shows the finished pieces, seam allowance and all, with nothing to grab. Switch it off here or from the frame’s top-right button to draw on the pattern again.'
-            : 'Tools: <b>V</b> Move · <b>A</b> Add (pen, rectangle, circle, block, SVG) · <b>M</b> Modify (extrude, join, bridge) · <b>C</b> Cut (line, circle, inset, curve, loop, dart) · <b>S</b> Sew (1:1, many : many) · <b>R</b> Ruler (ruler, measure line) · <b>F</b> Fabric (pick pieces, then a fabric in the ribbon). Middle-drag pan · scroll wheel zoom. Shift-drag a scale handle locks the aspect · Alt-drag one scales about the centre of the selection.'
+            : 'Tools: <b>V</b> Move · <b>A</b> Add (pen, rectangle, circle, block, SVG) · <b>M</b> Modify (extrude, join, bridge) · <b>C</b> Cut (line, circle, inset, curve, loop, dart) · <b>S</b> Sew (1:1, many : many) · <b>R</b> Ruler (ruler, measure line) · <b>F</b> Fabric (single fabric, picked pieces, or fabric pieces). Middle-drag pan · scroll wheel zoom. Shift-drag a scale handle locks the aspect · Alt-drag one scales about the centre of the selection.'
         }</p>
         ${this.deleteButtonHtml()}
       `;
@@ -9520,6 +9767,96 @@ export class StudioApp {
         return this.textNodeLabel(node);
       case 'group':
         return node.label || 'Group';
+    }
+  }
+
+  /** What a node's chrome title reads: the kind of thing it is, then its name. */
+  private nodeChromeTitle(node: CanvasNode): string {
+    switch (node.type) {
+      case 'patternFrame':
+        return `Container · ${this.nodeLabel(node)}`;
+      case 'meshFrame':
+        return `Mesh · ${this.nodeLabel(node)}`;
+      case 'transform3d':
+        return `Transform 3D · ${this.nodeLabel(node)}`;
+      case 'simViewport':
+        return `Sim · ${this.nodeLabel(node)}`;
+      case 'text':
+        return this.textNodeLabel(node);
+      default:
+        return '';
+    }
+  }
+
+  /**
+   * The document name a node's title can edit. Images, notes and groups have no
+   * document behind them, so their titles stay labels rather than fields.
+   */
+  private nodeEditableName(node: CanvasNode): string | null {
+    switch (node.type) {
+      case 'patternFrame':
+        return this.project.patterns.find((entry) => entry.id === node.patternId)?.name ?? null;
+      case 'meshFrame':
+        return this.project.meshes.find((entry) => entry.id === node.meshId)?.name ?? null;
+      case 'transform3d':
+        return (
+          this.project.transforms.find((entry) => entry.id === node.transformId)?.name ?? null
+        );
+      case 'simViewport':
+        return this.project.sims.find((entry) => entry.id === node.simId)?.name ?? null;
+      default:
+        return null;
+    }
+  }
+
+  /** One rename path for a node's document: history, the document, every title. */
+  private renameNodeDocument(nodeId: string, raw: string): void {
+    const node = this.canvasNode(nodeId);
+    if (!node) return;
+    const before = this.nodeEditableName(node);
+    const name = raw.trim();
+    if (before === null || !name || name === before) return;
+
+    this.pushUndo();
+    switch (node.type) {
+      case 'patternFrame': {
+        const pattern = this.project.patterns.find((entry) => entry.id === node.patternId);
+        if (pattern) pattern.name = name;
+        break;
+      }
+      case 'meshFrame': {
+        const mesh = this.project.meshes.find((entry) => entry.id === node.meshId);
+        if (mesh) mesh.name = name;
+        break;
+      }
+      case 'transform3d': {
+        const transform = this.project.transforms.find((entry) => entry.id === node.transformId);
+        if (transform) transform.name = name;
+        break;
+      }
+      case 'simViewport': {
+        const sim = this.project.sims.find((entry) => entry.id === node.simId);
+        if (sim) sim.name = name;
+        break;
+      }
+      default:
+        return;
+    }
+
+    this.markDirty();
+    this.syncNodeTitles();
+    this.refreshFullscreenTabs();
+    if (this.isNodeSelected(node.id)) this.renderInspector();
+    this.setStatus(`Renamed ${before} → ${name}`);
+  }
+
+  /** Repaint every mounted copy of a node title after its document was renamed. */
+  private syncNodeTitles(): void {
+    for (const node of this.project.canvas.nodes) {
+      const title = this.findNodeEl(node.id)?.querySelector(
+        ':scope > .node-chrome .node-title'
+      ) as HTMLElement | null;
+      if (title) title.textContent = this.nodeChromeTitle(node);
     }
   }
 

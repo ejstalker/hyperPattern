@@ -45,7 +45,8 @@ import { ViewportShadingControl } from './ViewportShadingControl';
 import type { Environment } from '../render/environment';
 import type { MaterialLibrary } from '../render/materials';
 import type { FabricLibrary } from '../fabrics/library';
-import { renderFabricPalette } from '../fabrics/palette';
+import { renderFabricMenu } from '../fabrics/palette';
+import { fabricModeOf } from '../pattern/fabricRegions';
 import {
   buildQuadrantLayout,
   pickQuadrant,
@@ -129,7 +130,7 @@ export class Transform3dRuntime {
   private selectionOverlay: SelectionOverlay | null = null;
   /** The Move and Rotate mode buttons, and the column the tools sit in. */
   private toolsColumn: HTMLElement | null = null;
-  /** Fabric tool toggle and the palette ribbon it brings up. */
+  /** Fabric tool toggle and the list it hangs underneath. */
   private fabricToggle: HTMLButtonElement | null = null;
   private fabricRibbon: HTMLElement | null = null;
   private fabricEnabled = false;
@@ -558,7 +559,7 @@ export class Transform3dRuntime {
    * dragging still orbits, which is how you get to the other side of a garment.
    * The behaviour itself lives in `ClothSewTool`, shared with the drape viewport.
    */
-  /** Fabric tool: pick pieces as usual, then choose a fabric in the ribbon. */
+  /** Fabric tool: choose a fabric for the picked pieces from the list under the button. */
   private mountFabricToggle(): void {
     this.fabricToggle?.remove();
     const button = document.createElement('button');
@@ -566,7 +567,7 @@ export class Transform3dRuntime {
     button.className = 'sim-fabric-toggle';
     button.innerHTML = `${FABRIC_ICON}<span>Fabric</span>`;
     button.setAttribute('aria-pressed', 'false');
-    button.title = 'Fabric — pick pieces, then choose a fabric in the ribbon';
+    button.title = 'Fabric — pick pieces, then choose a fabric in the menu';
     button.addEventListener('pointerdown', (e) => e.stopPropagation());
     button.addEventListener('click', (e) => {
       e.preventDefault();
@@ -575,10 +576,12 @@ export class Transform3dRuntime {
     });
     (this.toolsColumn ?? this.host).appendChild(button);
     this.fabricToggle = button;
+    this.syncFabricMode();
     this.syncFabricToggle();
   }
 
   setFabricEnabled(enabled: boolean): void {
+    if (enabled && this.fabricMode() === 'regions') return;
     this.fabricEnabled = enabled;
     this.syncFabricToggle();
     if (enabled) this.mountFabricRibbon();
@@ -588,6 +591,23 @@ export class Transform3dRuntime {
 
   isFabricEnabled(): boolean {
     return this.fabricEnabled;
+  }
+
+  private fabricMode(): 'single' | 'piece' | 'regions' {
+    return fabricModeOf(this.pattern);
+  }
+
+  private syncFabricMode(): void {
+    const regions = this.fabricMode() === 'regions';
+    if (this.fabricToggle) {
+      this.fabricToggle.hidden = regions;
+      this.fabricToggle.setAttribute('aria-hidden', String(regions));
+    }
+    if (regions && this.fabricEnabled) {
+      this.fabricEnabled = false;
+      if (this.fabricRibbon) this.fabricRibbon.hidden = true;
+    }
+    this.syncFabricToggle();
   }
 
   private syncFabricToggle(): void {
@@ -601,7 +621,7 @@ export class Transform3dRuntime {
       const ribbon = document.createElement('div');
       ribbon.className = 'sim-fabric-ribbon';
       ribbon.addEventListener('pointerdown', (e) => e.stopPropagation());
-      this.host.appendChild(ribbon);
+      (this.toolsColumn ?? this.host).appendChild(ribbon);
       this.fabricRibbon = ribbon;
     }
     this.fabricRibbon.hidden = false;
@@ -610,22 +630,35 @@ export class Transform3dRuntime {
 
   private refreshFabricRibbon(): void {
     if (!this.fabricRibbon) return;
-    const pieces = [...this.selectedPieceIds]
-      .map((id) => this.pattern?.pieces.find((piece) => piece.id === id))
-      .filter((piece): piece is NonNullable<typeof piece> => !!piece)
-      .map((piece) => ({ id: piece.id, name: piece.name, fabricId: piece.fabricId ?? null }));
-    renderFabricPalette(this.fabricRibbon, this.options.fabrics ?? null, {
-      pieces,
-      emptyLabel: 'Pick a piece',
-      onAssign: (pieceIds, fabricId) => {
-        this.options.onAssignFabric?.(pieceIds, fabricId);
-        this.refreshFabricRibbon();
-      },
-      onAssignOne: (pieceId, fabricId) => {
-        this.options.onAssignFabric?.([pieceId], fabricId);
-        this.refreshFabricRibbon();
-      },
-    });
+    const pieces =
+      this.fabricMode() === 'single'
+        ? this.pattern?.pieces ?? []
+        : [...this.selectedPieceIds]
+            .map((id) => this.pattern?.pieces.find((piece) => piece.id === id))
+            .filter((piece): piece is NonNullable<typeof piece> => !!piece);
+    renderFabricMenu(
+      this.fabricRibbon,
+      this.options.fabrics ?? null,
+      {
+        pieces: pieces.map((piece) => ({
+          id: piece.id,
+          name: piece.name,
+          fabricId: piece.fabricId ?? null,
+        })),
+        emptyLabel: 'Pick a piece',
+        onAssign: (pieceIds, fabricId) => {
+          this.options.onAssignFabric?.(pieceIds, fabricId);
+          this.refreshFabricRibbon();
+        },
+        onAssignOne:
+          this.fabricMode() === 'piece'
+            ? (pieceId, fabricId) => {
+                this.options.onAssignFabric?.([pieceId], fabricId);
+                this.refreshFabricRibbon();
+              }
+            : undefined,
+      }
+    );
   }
 
   private fabricPhysicsForPiece(pieceId: string) {
@@ -646,6 +679,7 @@ export class Transform3dRuntime {
 
   /** The library or an assignment changed: no remesh, no arrangement reset. */
   refreshFabrics(applyPhysics = true): void {
+    this.syncFabricMode();
     this.syncFabricAssignments();
     if (applyPhysics) {
       this.cloth?.applyFabricPhysics?.((pieceId) => this.fabricPhysicsForPiece(pieceId));
@@ -1228,6 +1262,7 @@ export class Transform3dRuntime {
   ): void {
     if (!this.avatarBody) return;
     this.pattern = pattern ?? null;
+    this.syncFabricMode();
     this.cloth?.destroy();
     const geom =
       mesh && mesh.vertices.length >= 3 && mesh.triangles.length >= 3
@@ -1321,7 +1356,10 @@ export class Transform3dRuntime {
             this.canvas,
             this.camera.getViewProjectMtx()
           );
-          const hit = ray && this.cloth ? this.cloth.raycast(ray.origin, ray.dir) : null;
+          const hit =
+            ray && this.cloth && !(this.pattern && this.pattern.pieces.length === 0)
+              ? this.cloth.raycast(ray.origin, ray.dir)
+              : null;
           if (hit && this.cloth) {
             if (e.shiftKey) {
               // Shift-click toggles membership; never starts a drag so pieces
@@ -1594,7 +1632,9 @@ export class Transform3dRuntime {
     // Same for the sew highlight: it is projected once per frame, so it follows
     // the camera and the cloth rather than drifting off the edge it marks.
     if (this.isSewEnabled()) this.sewTool?.sync();
-    this.renderer.render(this.cloth, this.camera);
+    this.renderer.render(this.cloth, this.camera, {
+      hideCloth: !!this.pattern && this.pattern.pieces.length === 0,
+    });
     this.syncMoveGizmo();
   }
 }

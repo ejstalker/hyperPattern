@@ -5,6 +5,8 @@ import type {
   BlockVariableBinding,
   BlockVariableDecl,
   DisplayPlacement,
+  FabricAssignmentMode,
+  FabricRegion,
   MeasureAnchor,
   MeasureItem,
   PatternDocument,
@@ -20,8 +22,17 @@ import type {
   Vec2,
 } from '../project/types';
 import type { FabricLibrary } from '../fabrics/library';
-import { renderFabricPalette } from '../fabrics/palette';
+import { fabricColorHex } from '../fabrics/library';
+import { renderFabricMenu, renderFabricRibbon } from '../fabrics/palette';
 import { formatLength, cmToDisplay, displayToCm } from '../project/types';
+import {
+  FABRIC_REGION_MIN_OVERLAP,
+  applyFabricRegions,
+  commonFabricId,
+  fabricModeOf,
+  fabricRegionOverlap,
+  normalizeFabricRegions,
+} from './fabricRegions';
 import {
   PATTERN_TEXT_MIN_CM,
   createPatternText,
@@ -308,6 +319,12 @@ export type PatternEditorCallbacks = {
   getFabrics?: () => FabricLibrary | null;
   /** Give these pieces one fabric variant (null clears it). */
   onAssignFabric?: (pieceIds: string[], fabricId: string | null) => void;
+  /**
+   * The fabric workflow changed in a way the host owns: the mode, the regions,
+   * or the assignments those regions wrote. The host records the edit, refreshes
+   * the palettes and re-bakes the cloth's physics — none of which moves geometry.
+   */
+  onFabricChange?: () => void;
 };
 
 /**
@@ -747,6 +764,28 @@ type DragKind =
       current: Vec2;
     }
   | { type: 'rulerCreate'; start: Vec2; current: Vec2; snap: boolean }
+  /** A fabric piece being drawn over the pattern in regions mode. */
+  | { type: 'fabricRegionDraw'; start: Vec2; current: Vec2 }
+  /** A fabric piece being carried, in pattern centimetres. */
+  | {
+      type: 'fabricRegionMove';
+      id: string;
+      start: Vec2;
+      origin: Vec2;
+      moved: boolean;
+      /** Pieces this region has covered during the drag, so it can let them go. */
+      painted: Set<string>;
+    }
+  /** A fabric piece's corner being dragged out, in pattern centimetres. */
+  | {
+      type: 'fabricRegionScale';
+      id: string;
+      corner: 'nw' | 'ne' | 'se' | 'sw';
+      start: Vec2;
+      rect: { x: number; y: number; widthCm: number; heightCm: number };
+      moved: boolean;
+      painted: Set<string>;
+    }
   /** A group frame being carried, which carries its pieces with it. */
   | {
       type: 'moveGroup';
@@ -920,6 +959,43 @@ function svgEl<K extends keyof SVGElementTagNameMap>(tag: K): SVGElementTagNameM
   return document.createElementNS(SVG_NS, tag);
 }
 
+/** The rectangle a fabric-piece drag describes, or null when it is a click. */
+function fabricRegionBox(
+  start: Vec2,
+  current: Vec2
+): { x: number; y: number; widthCm: number; heightCm: number } | null {
+  const x = Math.min(start.x, current.x);
+  const y = Math.min(start.y, current.y);
+  const widthCm = Math.abs(current.x - start.x);
+  const heightCm = Math.abs(current.y - start.y);
+  if (!(widthCm > 0.05) || !(heightCm > 0.05)) return null;
+  return { x, y, widthCm, heightCm };
+}
+
+/** Drag one corner of a fabric piece, keeping the opposite corner anchored. */
+function resizeFabricRegionRect(
+  start: { x: number; y: number; widthCm: number; heightCm: number },
+  pointer: Vec2,
+  corner: 'nw' | 'ne' | 'se' | 'sw'
+): { x: number; y: number; widthCm: number; heightCm: number } {
+  let left = start.x;
+  let right = start.x + start.widthCm;
+  let top = start.y;
+  let bottom = start.y + start.heightCm;
+  if (corner === 'nw' || corner === 'sw') left = pointer.x;
+  else right = pointer.x;
+  if (corner === 'nw' || corner === 'ne') top = pointer.y;
+  else bottom = pointer.y;
+  const x = Math.min(left, right);
+  const y = Math.min(top, bottom);
+  return {
+    x,
+    y,
+    widthCm: Math.max(0.5, Math.abs(right - left)),
+    heightCm: Math.max(0.5, Math.abs(bottom - top)),
+  };
+}
+
 /** A point detached from the document, for snapshots and previews. */
 function clonePoint(pt: BezierPoint): BezierPoint {
   return {
@@ -969,6 +1045,9 @@ function normalizePattern(
   // numbers nobody can read; dropping them keeps every reader's job simple.
   for (const piece of pattern.pieces) normalizePieceAttributes(piece);
   if (pattern.images) pattern.images = normalizePatternImages(pattern.images);
+  if (pattern.fabricRegions) {
+    pattern.fabricRegions = normalizeFabricRegions(pattern.fabricRegions);
+  }
   normalizeBlocks(pattern, getBlockDefinition, setFor);
 }
 
@@ -1000,8 +1079,14 @@ export class PatternEditor {
   private arrangeFields!: Record<'x' | 'y' | 'turn' | 'scale', HTMLInputElement>;
   /** The tool in hand's own options, top-left of the canvas. */
   private toolSettings: HTMLElement;
-  /** The Fabric tool's ribbon: every type and variant in the studio library. */
-  private fabricPaletteEl!: HTMLElement;
+  /** The Fabric tool's bottom-centre ribbon: the fabrics for the current mode. */
+  private fabricBar!: HTMLElement;
+  /** The fabric piece in hand in regions mode. */
+  private selectedFabricRegionId: string | null = null;
+  /** The last fabric chosen here, so a new fabric piece starts wearing it. */
+  private lastFabricPick: string | null | undefined = undefined;
+  /** Whether the full vertical fabric list is open under the More button. */
+  private fabricMoreMenuOpen = false;
   private parallelCheck: HTMLInputElement;
   private cornerCheck: HTMLInputElement;
   private svg: SVGSVGElement;
@@ -1413,7 +1498,7 @@ export class PatternEditor {
           </svg>
           <span class="pattern-tool-key" aria-hidden="true">R</span>
         </button>
-        <button type="button" data-tool="fabric" data-tip="Fabric · pick pieces, then a fabric in the ribbon" aria-label="Fabric">
+        <button type="button" data-tool="fabric" data-tip="Fabric · one fabric for the garment, picked pieces, or fabric pieces over the pattern" aria-label="Fabric">
           <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
             ${ICONS.fabric}
           </svg>
@@ -1809,10 +1894,23 @@ export class PatternEditor {
         </div>
       </div>
       <div class="pattern-settings-set pattern-settings-set-fabric" data-settings-for="fabric" hidden>
-        <div class="fabric-palette pattern-fabric-palette" data-fabric-palette></div>
+        <span class="pattern-settings-title">Fabric</span>
+        <div class="pattern-settings-group" role="group" aria-label="Fabric assignment mode">
+          <button type="button" data-fabric-mode="single" title="Single fabric — one fabric for every piece in this garment">Single fabric</button>
+          <button type="button" data-fabric-mode="piece" title="Pattern piece — pick pieces, then choose a fabric for them">Pattern piece</button>
+          <button type="button" data-fabric-mode="regions" title="Visualize fabric pieces — draw, move and scale fabric rectangles over the pattern; pieces at least halfway inside take their fabric">Visualize fabric pieces</button>
+        </div>
       </div>
     `;
     this.viewport.appendChild(this.toolSettings);
+
+    // The fabric picker belongs along the bottom middle, where the work it
+    // applies to is beside it and the tool's modes stay in the top-left ribbon.
+    this.fabricBar = document.createElement('div');
+    this.fabricBar.className = 'pattern-fabric-bar';
+    this.fabricBar.hidden = true;
+    this.sealOverlay(this.fabricBar);
+    this.viewport.appendChild(this.fabricBar);
 
     // Seam allowance: the same top-left slot, showing the piece's allowance and
     // the picked edge's own. The two fields are in the canvas' display unit, so
@@ -1884,9 +1982,27 @@ export class PatternEditor {
       this.notifyReferenceChange();
       this.redraw();
     });
-    this.fabricPaletteEl = this.toolSettings.querySelector(
-      '[data-fabric-palette]'
-    ) as HTMLElement;
+    this.toolSettings.querySelectorAll('button[data-fabric-mode]').forEach((el) => {
+      const btn = el as HTMLButtonElement;
+      btn.addEventListener('click', () =>
+        this.setFabricMode(btn.dataset.fabricMode as FabricAssignmentMode)
+      );
+    });
+    this.fabricBar.addEventListener('click', (e) => {
+      const target = e.target as HTMLElement;
+      // The quick row and the full list bind their own buttons; only the
+      // region's Delete action belongs to the bar itself.
+      if (target.closest('.fabric-ribbon') || target.closest('.pattern-fabric-more-menu')) {
+        return;
+      }
+      const deleteBtn = target.closest(
+        'button[data-fabric-region-delete]'
+      ) as HTMLButtonElement | null;
+      if (deleteBtn) {
+        e.preventDefault();
+        this.deleteSelectedFabricRegion();
+      }
+    });
     this.sealOverlay(this.toolSettings);
     // The ruler's measurement picker is a dropdown of the ribbon, beside its two
     // tools: the library it lists is the one the tool is set to read.
@@ -2540,6 +2656,7 @@ export class PatternEditor {
     if (w === this.lastChromeLayout.w && h === this.lastChromeLayout.h) return;
     this.lastChromeLayout = { w, h };
     this.redraw();
+    this.syncFabricBar();
   }
 
   private bindViewportResize(): void {
@@ -2573,6 +2690,13 @@ export class PatternEditor {
       if (this.importDialog) {
         this.closeSvgImportDialog();
         e.preventDefault();
+        return;
+      }
+      if (this.fabricMoreMenuOpen) {
+        this.fabricMoreMenuOpen = false;
+        this.refreshFabricPalette();
+        e.preventDefault();
+        e.stopPropagation();
         return;
       }
       if (!this.viewMenu.hidden) {
@@ -2865,6 +2989,7 @@ export class PatternEditor {
     this.selectedPieceId = pattern.pieces[0]?.id ?? null;
     this.clearSelection();
     if (!opts.preserveView) this.fitView();
+    this.syncFabricBar();
     this.redraw();
   }
 
@@ -3426,35 +3551,369 @@ export class PatternEditor {
       btn.classList.toggle('active', (btn as HTMLElement).dataset.tool === tool);
     }
     this.syncToolRail();
-    if (tool === 'fabric') this.refreshFabricPalette();
+    this.syncFabricBar();
     this.applyCursor(null);
     this.redraw();
   }
 
   /**
-   * Repaint the Fabric ribbon from the studio library and the current pick.
+   * Repaint the Fabric bar from the studio library and the current pick.
    * Public because the host calls it when the library itself was edited in the
-   * Fabrics library: the palette is a view of that library, not a copy.
+   * Fabrics library: the bar is a view of that library, not a copy.
    */
   refreshFabricPalette(): void {
-    if (!this.fabricPaletteEl) return;
-    const pieces = this.pattern.pieces
-      .filter((piece) =>
-        pieceRings(piece).some((ring) => ring.some((pt) => this.selectedIds.has(pt.id)))
-      )
-      .map((piece) => ({
-        id: piece.id,
-        name: piece.name,
-        fabricId: piece.fabricId ?? null,
-      }));
-    renderFabricPalette(this.fabricPaletteEl, this.cbs.getFabrics?.() ?? null, {
-      pieces,
-      emptyLabel: 'Pick a piece',
-      onAssign: (pieceIds, fabricId) => this.cbs.onAssignFabric?.(pieceIds, fabricId),
-      onAssignOne: (pieceId, fabricId) => this.cbs.onAssignFabric?.([pieceId], fabricId),
+    this.syncFabricBar();
+  }
+
+  private fabricMode(): FabricAssignmentMode {
+    return fabricModeOf(this.pattern);
+  }
+
+  /** Show the bottom fabric bar only while the Fabric tool is in hand. */
+  private syncFabricBar(): void {
+    if (!this.fabricBar) return;
+    const visible = this.tool === 'fabric' && !this.displayOn && !this.readOnly;
+    this.fabricBar.hidden = !visible;
+    if (!visible) {
+      this.fabricMoreMenuOpen = false;
+      return;
+    }
+    const library = this.cbs.getFabrics?.() ?? null;
+    switch (this.fabricMode()) {
+      case 'single':
+        this.renderFabricSingleBar(library);
+        break;
+      case 'regions':
+        this.renderFabricRegionBar(library);
+        break;
+      default:
+        this.renderFabricPieceBar(library);
+    }
+  }
+
+  /**
+   * The shared fabric row: the few options that fit and a More button for the
+   * full vertical list, so every mode's bar stays one line wide.
+   */
+  private renderFabricQuickPicker(
+    picker: HTMLElement,
+    library: FabricLibrary | null,
+    options: {
+      selectedFabric: string | null | undefined;
+      disabled: boolean;
+      menuPieces: readonly { id: string; name: string; fabricId: string | null }[];
+      emptyLabel: string;
+      onPick: (fabricId: string | null) => void;
+      onAssign: (pieceIds: string[], fabricId: string | null) => void;
+    }
+  ): void {
+    const showMore = renderFabricRibbon(picker, library, {
+      selectedFabric: options.selectedFabric,
+      disabled: options.disabled,
+      moreOpen: this.fabricMoreMenuOpen && !options.disabled,
+      onPick: (fabricId) => {
+        this.fabricMoreMenuOpen = false;
+        options.onPick(fabricId);
+      },
+      onMore: () => {
+        this.fabricMoreMenuOpen = !this.fabricMoreMenuOpen;
+        this.refreshFabricPalette();
+      },
     });
-    // A ribbon that just changed height moves the block panel under it.
+    if (!showMore) {
+      this.fabricMoreMenuOpen = false;
+      return;
+    }
+    if (!this.fabricMoreMenuOpen || options.disabled) return;
+    const menu = document.createElement('div');
+    menu.className = 'pattern-fabric-more-menu';
+    menu.dataset.fabricMoreMenu = '';
+    menu.setAttribute('role', 'listbox');
+    picker.append(menu);
+    renderFabricMenu(menu, library, {
+      pieces: options.menuPieces,
+      emptyLabel: options.emptyLabel,
+      showHead: false,
+      onAssign: (pieceIds, fabricId) => {
+        this.fabricMoreMenuOpen = false;
+        options.onAssign(pieceIds, fabricId);
+        this.refreshFabricPalette();
+      },
+    });
+  }
+
+  private fabricMenuPieces(
+    pieces: readonly PatternPiece[]
+  ): Array<{ id: string; name: string; fabricId: string | null }> {
+    return pieces.map((piece) => ({
+      id: piece.id,
+      name: piece.name,
+      fabricId: piece.fabricId ?? null,
+    }));
+  }
+
+  /** One fabric for the whole garment, chosen from a few quick options. */
+  private renderFabricSingleBar(library: FabricLibrary | null): void {
+    const pieces = this.pattern.pieces;
+    const shared = commonFabricId(pieces);
+    const mixed = pieces.length > 0 && shared === undefined;
+    const count = `${pieces.length} piece${pieces.length === 1 ? '' : 's'}`;
+    this.fabricBar.innerHTML = `
+      <span class="pattern-fabric-bar-title">Single fabric</span>
+      <div class="pattern-fabric-bar-picker" data-fabric-picker></div>
+      ${mixed ? '<span class="pattern-fabric-bar-hint">Mixed fabrics</span>' : ''}
+      <span class="pattern-fabric-bar-count">${this.escapeHtml(count)}</span>
+    `;
+    const picker = this.fabricBar.querySelector('[data-fabric-picker]') as HTMLElement;
+    this.renderFabricQuickPicker(picker, library, {
+      selectedFabric: shared,
+      disabled: pieces.length === 0,
+      menuPieces: this.fabricMenuPieces(pieces),
+      emptyLabel: 'No pieces',
+      onPick: (fabricId) => this.assignFabricToAll(fabricId),
+      onAssign: (pieceIds, fabricId) => {
+        this.lastFabricPick = fabricId;
+        this.cbs.onAssignFabric?.(pieceIds, fabricId);
+      },
+    });
+  }
+
+  /** The picked pieces, and every fabric in the studio, along the bottom. */
+  private renderFabricPieceBar(library: FabricLibrary | null): void {
+    const selected = this.selectedFabricPieces();
+    const picking = selected.length > 0;
+    // With nothing picked, show the garment's current fabric rather than a blank
+    // ribbon: a Single fabric choice is already on every piece, and switching
+    // modes must not look like it wiped them.
+    const shown = picking ? selected : this.pattern.pieces;
+    const shared = commonFabricId(shown);
+    const count = picking
+      ? `${selected.length} piece${selected.length === 1 ? '' : 's'}`
+      : shown.length > 0
+        ? `All ${shown.length} pieces`
+        : 'No pieces';
+    const hint = picking
+      ? 'Shift-click to pick more'
+      : shown.length > 0
+        ? 'Pick a piece to change it'
+        : 'Draw a piece first';
+    this.fabricBar.innerHTML = `
+      <span class="pattern-fabric-bar-title">Pattern piece</span>
+      <span class="pattern-fabric-bar-count">${this.escapeHtml(count)}</span>
+      <div class="pattern-fabric-bar-picker" data-fabric-picker></div>
+      <span class="pattern-fabric-bar-hint">${this.escapeHtml(hint)}</span>
+    `;
+    const picker = this.fabricBar.querySelector('[data-fabric-picker]') as HTMLElement;
+    this.renderFabricQuickPicker(picker, library, {
+      selectedFabric: shared,
+      disabled: !picking,
+      menuPieces: this.fabricMenuPieces(selected),
+      emptyLabel: 'Pick a piece',
+      onPick: (fabricId) => {
+        this.assignFabricToSelection(fabricId);
+        this.refreshFabricPalette();
+      },
+      onAssign: (pieceIds, fabricId) => {
+        this.lastFabricPick = fabricId;
+        this.cbs.onAssignFabric?.(pieceIds, fabricId);
+      },
+    });
+  }
+
+  /** The fabric pieces drawn over the pattern, and the fabric for the one in hand. */
+  private renderFabricRegionBar(library: FabricLibrary | null): void {
+    const regions = this.pattern.fabricRegions ?? [];
+    const selected = this.findFabricRegion(this.selectedFabricRegionId);
+    const index = selected ? regions.indexOf(selected) : -1;
+    const count = selected
+      ? `Piece ${index + 1} of ${regions.length}`
+      : regions.length > 0
+        ? 'Select a fabric piece'
+        : 'Drag a rectangle on the pattern';
+    this.fabricBar.innerHTML = `
+      <span class="pattern-fabric-bar-title">Fabric piece</span>
+      <span class="pattern-fabric-bar-count">${this.escapeHtml(count)}</span>
+      <div class="pattern-fabric-bar-picker" data-fabric-picker></div>
+      ${
+        selected
+          ? '<button type="button" class="pattern-fabric-bar-delete" data-fabric-region-delete title="Delete this fabric piece">Delete</button>'
+          : ''
+      }
+    `;
+    const picker = this.fabricBar.querySelector('[data-fabric-picker]') as HTMLElement;
+    this.renderFabricQuickPicker(picker, library, {
+      selectedFabric: selected ? selected.fabricId : undefined,
+      disabled: !selected,
+      menuPieces: selected
+        ? [{ id: selected.id, name: 'Fabric piece', fabricId: selected.fabricId }]
+        : [],
+      emptyLabel: 'Select a fabric piece',
+      onPick: (fabricId) => {
+        if (selected) {
+          this.setFabricRegionFabric(selected.id, fabricId);
+          this.refreshFabricPalette();
+        }
+      },
+      onAssign: (_pieceIds, fabricId) => {
+        if (selected) this.setFabricRegionFabric(selected.id, fabricId);
+      },
+    });
+  }
+
+  private selectedFabricPieces(): PatternPiece[] {
+    return this.pattern.pieces.filter((piece) =>
+      pieceRings(piece).some((ring) => ring.some((pt) => this.selectedIds.has(pt.id)))
+    );
+  }
+
+  private findFabricRegion(id: string | null): FabricRegion | null {
+    if (!id) return null;
+    return this.pattern.fabricRegions?.find((region) => region.id === id) ?? null;
+  }
+
+  /** Pieces a rectangle covers enough to paint. */
+  private fabricPiecesCoveredBy(region: FabricRegion): string[] {
+    return this.pattern.pieces
+      .filter((piece) => fabricRegionOverlap(piece, region) >= FABRIC_REGION_MIN_OVERLAP)
+      .map((piece) => piece.id);
+  }
+
+  /**
+   * A rectangle that has been dragged off a piece takes its fabric with it.
+   * Only pieces the rectangle touched during this gesture are let go; pieces it
+   * never covered keep whatever assignment they had.
+   */
+  private releaseFabricPiecesNotCovered(painted: Set<string>): void {
+    const regions = this.pattern.fabricRegions ?? [];
+    for (const pieceId of painted) {
+      const piece = this.pattern.pieces.find((entry) => entry.id === pieceId);
+      if (!piece) continue;
+      const stillCovered = regions.some(
+        (region) => fabricRegionOverlap(piece, region) >= FABRIC_REGION_MIN_OVERLAP
+      );
+      if (!stillCovered) delete piece.fabricId;
+    }
+  }
+
+  private selectFabricRegion(id: string | null): void {
+    if (this.selectedFabricRegionId === id) return;
+    this.selectedFabricRegionId = id;
+    this.refreshFabricPalette();
+  }
+
+  /** Pick one of the three fabric workflows; the bar follows it. */
+  private setFabricMode(mode: FabricAssignmentMode): void {
+    if (mode !== 'single' && mode !== 'piece' && mode !== 'regions') return;
+    if (this.fabricMode() === mode) return;
+    this.fabricMoreMenuOpen = false;
+    this.markBeforeChange();
+    this.pattern.fabricMode = mode;
+    if (mode !== 'regions') this.selectedFabricRegionId = null;
+    // Rectangles already drawn are re-read on entry, so the pieces they cover
+    // agree with the colours shown over them.
+    if (mode === 'regions' && (this.pattern.fabricRegions?.length ?? 0) > 0) {
+      applyFabricRegions(this.pattern);
+    }
+    this.endHistoryGesture();
     this.syncToolSettings();
+    this.refreshFabricPalette();
+    this.cbs.onFabricChange?.();
+    this.redraw();
+  }
+
+  /** Mode 1: every piece in the garment wears the chosen fabric. */
+  private assignFabricToAll(fabricId: string | null): void {
+    const ids = this.pattern.pieces.map((piece) => piece.id);
+    if (ids.length === 0) return;
+    this.lastFabricPick = fabricId;
+    this.cbs.onAssignFabric?.(ids, fabricId);
+    this.refreshFabricPalette();
+  }
+
+  /** Mode 2: the picked pieces wear the chosen fabric. */
+  private assignFabricToSelection(fabricId: string | null): void {
+    const ids = this.selectedFabricPieces().map((piece) => piece.id);
+    if (ids.length === 0) return;
+    this.lastFabricPick = fabricId;
+    this.cbs.onAssignFabric?.(ids, fabricId);
+  }
+
+  private setFabricRegionFabric(regionId: string, fabricId: string | null): void {
+    const region = this.findFabricRegion(regionId);
+    if (!region || region.fabricId === fabricId) return;
+    this.markBeforeChange();
+    region.fabricId = fabricId;
+    this.lastFabricPick = fabricId;
+    applyFabricRegions(this.pattern);
+    this.endHistoryGesture();
+    this.cbs.onFabricChange?.();
+    this.refreshFabricPalette();
+    this.redraw();
+  }
+
+  private deleteSelectedFabricRegion(): void {
+    const regions = this.pattern.fabricRegions;
+    if (!regions) return;
+    const index = regions.findIndex((region) => region.id === this.selectedFabricRegionId);
+    if (index < 0) return;
+    const removed = regions[index]!;
+    // Pieces the rectangle painted lose the fabric with it, unless another
+    // rectangle still covers them. Pieces outside it are left alone.
+    const painted = this.pattern.pieces.filter(
+      (piece) => fabricRegionOverlap(piece, removed) >= FABRIC_REGION_MIN_OVERLAP
+    );
+    this.markBeforeChange();
+    regions.splice(index, 1);
+    this.selectedFabricRegionId = null;
+    applyFabricRegions(this.pattern);
+    for (const piece of painted) {
+      const stillCovered = regions.some(
+        (region) => fabricRegionOverlap(piece, region) >= FABRIC_REGION_MIN_OVERLAP
+      );
+      if (!stillCovered) delete piece.fabricId;
+    }
+    this.endHistoryGesture();
+    this.cbs.onFabricChange?.();
+    this.refreshFabricPalette();
+    this.redraw();
+  }
+
+  /** Move the rectangles' fabrics onto the pieces, after a piece was edited. */
+  private commitFabricAssignments(): void {
+    applyFabricRegions(this.pattern);
+    this.cbs.onFabricChange?.();
+    this.refreshFabricPalette();
+    this.redraw();
+  }
+
+  /** The fabric a new region starts with: the last pick, or the pieces under it. */
+  private fabricForNewRegion(box: {
+    x: number;
+    y: number;
+    widthCm: number;
+    heightCm: number;
+  }): string | null {
+    if (this.lastFabricPick !== undefined) {
+      if (this.lastFabricPick === null) return null;
+      const library = this.cbs.getFabrics?.();
+      if (!library || library.hasVariant(this.lastFabricPick)) return this.lastFabricPick;
+    }
+    const probe: FabricRegion = { id: 'probe', ...box, fabricId: null };
+    const counts = new Map<string | null, number>();
+    for (const piece of this.pattern.pieces) {
+      if (fabricRegionOverlap(piece, probe) < FABRIC_REGION_MIN_OVERLAP) continue;
+      const id = piece.fabricId ?? null;
+      counts.set(id, (counts.get(id) ?? 0) + 1);
+    }
+    let best: string | null = null;
+    let bestCount = 0;
+    for (const [id, count] of counts) {
+      if (count > bestCount) {
+        best = id;
+        bestCount = count;
+      }
+    }
+    return best;
   }
 
   /** Cursor the active tool uses when nothing is under the pointer. */
@@ -4469,6 +4928,10 @@ export class PatternEditor {
     this.drawBlockHighlight();
 
     this.drawSeams();
+
+    // Fabric pieces are an overlay on the sheet, like the UV boxes on a mesh:
+    // they are a way of seeing and painting the assignment, not pattern work.
+    this.drawFabricRegions();
 
     // Extrude tool: the edge in hand, and the tab it is pulling out.
     if (this.extrudeHover) this.drawExtrudeHover(this.extrudeHover);
@@ -10499,6 +10962,10 @@ export class PatternEditor {
   private onPointerDown(e: PointerEvent): void {
     this.root.focus({ preventScroll: true });
     if (e.button === 0) this.hideContextMenu();
+    if (this.fabricMoreMenuOpen) {
+      this.fabricMoreMenuOpen = false;
+      this.refreshFabricPalette();
+    }
 
     // Alt over a scale handle means "scale about the selection centre", so the
     // handle takes precedence over the Alt-pan gesture there. Alt on a point is
@@ -10730,8 +11197,54 @@ export class PatternEditor {
 
     // Fabric picks whole pieces, from their fill or any of their edges, and
     // never edits a point: the ribbon is where the fabric is chosen, so all the
-    // click has to do is say which pieces it applies to.
+    // click has to do is say which pieces it applies to. In regions mode the
+    // fabric pieces are the thing in hand, so presses belong to them instead.
     if (this.tool === 'fabric') {
+      if (this.fabricMode() === 'regions') {
+        const regionEl = (e.target as Element | null)?.closest?.(
+          '[data-fabric-region-id]'
+        ) as SVGElement | null;
+        const regionId = regionEl?.dataset.fabricRegionId ?? null;
+        const corner = regionEl?.dataset.fabricCorner ?? null;
+        if (regionId) {
+          this.selectFabricRegion(regionId);
+          const region = this.findFabricRegion(regionId);
+          if (!region) return;
+          if (corner === 'nw' || corner === 'ne' || corner === 'se' || corner === 'sw') {
+            this.markBeforeChange();
+            this.drag = {
+              type: 'fabricRegionScale',
+              id: regionId,
+              corner,
+              start: p,
+              rect: { x: region.x, y: region.y, widthCm: region.widthCm, heightCm: region.heightCm },
+              moved: false,
+              painted: new Set(this.fabricPiecesCoveredBy(region)),
+            };
+          } else {
+            this.drag = {
+              type: 'fabricRegionMove',
+              id: regionId,
+              start: p,
+              origin: { x: region.x, y: region.y },
+              moved: false,
+              painted: new Set(this.fabricPiecesCoveredBy(region)),
+            };
+          }
+          this.svg.setPointerCapture(e.pointerId);
+          e.preventDefault();
+          this.redraw();
+          return;
+        }
+        // Empty canvas: draw a new fabric piece. Alt and middle still pan, and
+        // a press that does not travel is just a deselection.
+        this.selectFabricRegion(null);
+        this.drag = { type: 'fabricRegionDraw', start: p, current: p };
+        this.svg.setPointerCapture(e.pointerId);
+        e.preventDefault();
+        this.redraw();
+        return;
+      }
       const piece = pieceId
         ? this.pattern.pieces.find((entry) => entry.id === pieceId) ?? null
         : null;
@@ -11898,6 +12411,10 @@ export class PatternEditor {
       const btn = el as HTMLButtonElement;
       btn.classList.toggle('is-active', btn.dataset.rulerMode === this.rulerMode);
     });
+    this.toolSettings.querySelectorAll('button[data-fabric-mode]').forEach((el) => {
+      const btn = el as HTMLButtonElement;
+      btn.classList.toggle('is-active', btn.dataset.fabricMode === this.fabricMode());
+    });
     this.toolSettings.querySelectorAll('button[data-join-mode]').forEach((el) => {
       const btn = el as HTMLButtonElement;
       btn.classList.toggle('is-active', btn.dataset.joinMode === this.joinMode);
@@ -12683,6 +13200,99 @@ export class PatternEditor {
     this.svg.appendChild(path);
   }
 
+  /**
+   * Fabric pieces, as boxes over the sheet: filled with their fabric and
+   * labelled, with four corner grips on the one in hand. A drag previews the
+   * rectangle being drawn in the same language.
+   */
+  private drawFabricRegions(): void {
+    if (this.tool !== 'fabric' || this.fabricMode() !== 'regions') return;
+    const regions = this.pattern.fabricRegions ?? [];
+    const drawDrag = this.drag?.type === 'fabricRegionDraw' ? this.drag : null;
+    if (regions.length === 0 && !drawDrag) return;
+    const layer = svgEl('g');
+    layer.setAttribute('class', 'pattern-fabric-regions');
+    const library = this.cbs.getFabrics?.() ?? null;
+    regions.forEach((region, index) =>
+      this.appendFabricRegion(layer, region, index, library)
+    );
+    if (drawDrag) {
+      const box = fabricRegionBox(drawDrag.start, drawDrag.current);
+      if (box) {
+        const rect = svgEl('rect');
+        rect.setAttribute('x', String(box.x));
+        rect.setAttribute('y', String(box.y));
+        rect.setAttribute('width', String(box.widthCm));
+        rect.setAttribute('height', String(box.heightCm));
+        rect.setAttribute('rx', String(this.px(2)));
+        rect.setAttribute('class', 'pattern-fabric-region is-preview');
+        layer.appendChild(rect);
+      }
+    }
+    this.svg.appendChild(layer);
+  }
+
+  private appendFabricRegion(
+    layer: SVGGElement,
+    region: FabricRegion,
+    index: number,
+    library: FabricLibrary | null
+  ): void {
+    const selected = region.id === this.selectedFabricRegionId;
+    const variant = library?.variantById(region.fabricId) ?? null;
+    const type = library?.typeById(variant?.typeId) ?? null;
+    const color = variant ? fabricColorHex(variant.color) : '#8a8278';
+
+    const rect = svgEl('rect');
+    rect.setAttribute('x', String(region.x));
+    rect.setAttribute('y', String(region.y));
+    rect.setAttribute('width', String(region.widthCm));
+    rect.setAttribute('height', String(region.heightCm));
+    rect.setAttribute('rx', String(this.px(2)));
+    rect.setAttribute('class', `pattern-fabric-region${selected ? ' is-selected' : ''}`);
+    rect.setAttribute('fill', color);
+    rect.setAttribute('fill-opacity', selected ? '0.28' : '0.16');
+    rect.setAttribute('stroke', color);
+    rect.setAttribute('stroke-width', String(this.px(selected ? 2 : 1.3)));
+    if (!selected) {
+      rect.setAttribute('stroke-dasharray', `${this.px(7)} ${this.px(5)}`);
+    }
+    rect.dataset.fabricRegionId = region.id;
+    layer.appendChild(rect);
+
+    const label = svgEl('text');
+    label.setAttribute('x', String(region.x + this.px(5)));
+    label.setAttribute('y', String(region.y + this.px(13)));
+    label.setAttribute('class', 'pattern-fabric-region-label');
+    label.setAttribute('font-size', String(this.px(10.5)));
+    label.setAttribute('stroke-width', String(this.px(3)));
+    label.dataset.fabricRegionId = region.id;
+    const name = variant ? `${type?.name ?? 'Fabric'} · ${variant.name}` : 'No fabric';
+    const text = `Fabric piece ${index + 1} · ${name}`;
+    label.textContent = text.length > 40 ? `${text.slice(0, 39)}…` : text;
+    layer.appendChild(label);
+
+    if (!selected) return;
+    const size = this.px(8);
+    const corners: Array<{ corner: 'nw' | 'ne' | 'se' | 'sw'; x: number; y: number }> = [
+      { corner: 'nw', x: region.x, y: region.y },
+      { corner: 'ne', x: region.x + region.widthCm, y: region.y },
+      { corner: 'sw', x: region.x, y: region.y + region.heightCm },
+      { corner: 'se', x: region.x + region.widthCm, y: region.y + region.heightCm },
+    ];
+    for (const handle of corners) {
+      const grip = svgEl('rect');
+      grip.setAttribute('x', String(handle.x - size / 2));
+      grip.setAttribute('y', String(handle.y - size / 2));
+      grip.setAttribute('width', String(size));
+      grip.setAttribute('height', String(size));
+      grip.setAttribute('class', `pattern-fabric-region-handle is-${handle.corner}`);
+      grip.dataset.fabricRegionId = region.id;
+      grip.dataset.fabricCorner = handle.corner;
+      layer.appendChild(grip);
+    }
+  }
+
   private drawSeams(): void {
     // The sew tool exists to answer "what is already stitched to what?", so the
     // links between sewn edges come on with it; the view toggle is for every
@@ -13347,6 +13957,49 @@ export class PatternEditor {
       return;
     }
 
+    if (this.drag.type === 'fabricRegionDraw') {
+      this.drag.current = p;
+      this.redraw();
+      return;
+    }
+
+    if (this.drag.type === 'fabricRegionMove') {
+      const d = this.drag;
+      const region = this.findFabricRegion(d.id);
+      if (!region) return;
+      for (const id of this.fabricPiecesCoveredBy(region)) d.painted.add(id);
+      if (!d.moved) {
+        d.moved = true;
+        this.markBeforeChange();
+      }
+      region.x = d.origin.x + (p.x - d.start.x);
+      region.y = d.origin.y + (p.y - d.start.y);
+      applyFabricRegions(this.pattern);
+      this.releaseFabricPiecesNotCovered(d.painted);
+      this.redraw();
+      return;
+    }
+
+    if (this.drag.type === 'fabricRegionScale') {
+      const d = this.drag;
+      const region = this.findFabricRegion(d.id);
+      if (!region) return;
+      for (const id of this.fabricPiecesCoveredBy(region)) d.painted.add(id);
+      if (!d.moved) {
+        d.moved = true;
+        this.markBeforeChange();
+      }
+      const box = resizeFabricRegionRect(d.rect, p, d.corner);
+      region.x = box.x;
+      region.y = box.y;
+      region.widthCm = box.widthCm;
+      region.heightCm = box.heightCm;
+      applyFabricRegions(this.pattern);
+      this.releaseFabricPiecesNotCovered(d.painted);
+      this.redraw();
+      return;
+    }
+
     if (this.drag.type === 'blockMove') {
       const d = this.drag;
       const instance = this.blocks().find((b) => b.id === d.id);
@@ -13689,9 +14342,21 @@ export class PatternEditor {
   }
 
   private onPointerUp(e: PointerEvent): void {
+    const edited = this.historyArmed;
+    const regionDrag = this.drag?.type.startsWith('fabricRegion') ?? false;
     try {
       this.finishGesture(e);
     } finally {
+      // Moving a piece can change which fabric pieces it lies in. The region
+      // gestures have already done this in their own finish handlers.
+      if (
+        edited &&
+        !regionDrag &&
+        this.tool === 'fabric' &&
+        this.fabricMode() === 'regions'
+      ) {
+        this.commitFabricAssignments();
+      }
       // The gesture is over and whatever it changed is final. A host that has
       // expensive follow-up work — a running drape waiting for a re-cut — waits
       // for this rather than doing it on every pointer move.
@@ -13744,6 +14409,45 @@ export class PatternEditor {
         this.setSelection(this.pointsInRect(finished.start, finished.current));
       }
       this.endHistoryGesture();
+      this.redraw();
+      return;
+    }
+
+    if (finished.type === 'fabricRegionDraw') {
+      const box = fabricRegionBox(finished.start, finished.current);
+      if (
+        !box ||
+        dist(finished.start, finished.current) < Math.max(0.5, this.px(6))
+      ) {
+        // A press that never travelled is a deselection, not a tiny rectangle.
+        this.selectFabricRegion(null);
+        this.endHistoryGesture();
+        this.redraw();
+        return;
+      }
+      this.markBeforeChange();
+      const region: FabricRegion = {
+        id: uid('fabric-region'),
+        ...box,
+        fabricId: this.fabricForNewRegion(box),
+      };
+      this.pattern.fabricRegions = [...(this.pattern.fabricRegions ?? []), region];
+      this.selectedFabricRegionId = region.id;
+      applyFabricRegions(this.pattern);
+      this.endHistoryGesture();
+      this.cbs.onFabricChange?.();
+      this.refreshFabricPalette();
+      this.redraw();
+      return;
+    }
+
+    if (finished.type === 'fabricRegionMove' || finished.type === 'fabricRegionScale') {
+      this.endHistoryGesture();
+      if (finished.moved) {
+        applyFabricRegions(this.pattern);
+        this.cbs.onFabricChange?.();
+        this.refreshFabricPalette();
+      }
       this.redraw();
       return;
     }

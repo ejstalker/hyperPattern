@@ -11,11 +11,7 @@ import type {
   Vec2,
 } from './types';
 import { DEFAULT_DISPLAY_UNIT } from './types';
-import {
-  DEFAULT_CANVAS_CM_SCALE,
-  CONTAINER_PADDING_CM,
-  piecesBoundsCm,
-} from './containers';
+import { DEFAULT_CANVAS_CM_SCALE } from './containers';
 import { DEFAULT_MESH_SETTINGS, triangulatePattern } from '../mesh/triangulate';
 import { getDefaultSimCamera, syncDefaultCameraFromDrapeA } from '../sim/cameraDefaults';
 
@@ -277,16 +273,23 @@ export function remeshDocument(mesh: MeshDocument, pattern: PatternDocument | un
   mesh.geometry = triangulatePattern(pattern, mesh.settings);
 }
 
+/** The empty working area a new pattern container opens at, in canvas units. */
+const EMPTY_PATTERN_FRAME_WIDTH = 420;
+const EMPTY_PATTERN_FRAME_HEIGHT = 320;
+
 export function createDefaultProject(): ProjectDocument {
   const patternId = uid('pattern');
   const meshId = uid('mesh');
   const simId = uid('sim');
-  const piece = rectPiece('Front panel', 40, 50, { x: 5, y: 5 });
 
+  // A new file starts as a blank sheet with somewhere to draw: one empty 2D
+  // pattern container, and one drape already wired to it. The remesh and
+  // transform stages live inside the drape, as they do for every drape made on
+  // the board, so the board shows the two containers and nothing else.
   const pattern: PatternDocument = {
     id: patternId,
     name: 'Study A',
-    pieces: [piece],
+    pieces: [],
     seams: [],
   };
 
@@ -299,18 +302,13 @@ export function createDefaultProject(): ProjectDocument {
     seams: [],
   };
 
-  // The study's frame is fitted around its work at the canvas scale, so the
-  // pattern is the same size inside the container as it would be on the page.
-  const studyBounds = piecesBoundsCm(pattern.pieces)!;
   const canvasContainer = {
     type: 'patternFrame' as const,
     patternId,
-    x: (studyBounds.min.x - CONTAINER_PADDING_CM) * DEFAULT_CANVAS_CM_SCALE,
-    y: (studyBounds.min.y - CONTAINER_PADDING_CM) * DEFAULT_CANVAS_CM_SCALE,
-    width: (studyBounds.max.x - studyBounds.min.x + CONTAINER_PADDING_CM * 2) *
-      DEFAULT_CANVAS_CM_SCALE,
-    height: (studyBounds.max.y - studyBounds.min.y + CONTAINER_PADDING_CM * 2) *
-      DEFAULT_CANVAS_CM_SCALE,
+    x: 40,
+    y: 80,
+    width: EMPTY_PATTERN_FRAME_WIDTH,
+    height: EMPTY_PATTERN_FRAME_HEIGHT,
     zIndex: 1,
     cmScale: DEFAULT_CANVAS_CM_SCALE,
     viewX: 0,
@@ -323,9 +321,10 @@ export function createDefaultProject(): ProjectDocument {
     name: 'Panel mesh',
     patternId,
     settings: { ...DEFAULT_MESH_SETTINGS },
+    // No pieces yet, so there is nothing to mesh. The first panel drawn in the
+    // 2D container fills this in through the ordinary live remesh.
     geometry: null,
   };
-  remeshDocument(mesh, pattern);
 
   const transform = createTransform3dDocument(meshId, 'Transform 3D');
   const transformId = transform.id;
@@ -359,8 +358,8 @@ export function createDefaultProject(): ProjectDocument {
           type: 'meshFrame',
           id: uid('node'),
           meshId,
-          x: 420,
-          y: 100,
+          x: 40,
+          y: 40,
           width: DEFAULT_MESH_FRAME_WIDTH,
           height: DEFAULT_MESH_FRAME_HEIGHT,
           zIndex: 2,
@@ -369,8 +368,8 @@ export function createDefaultProject(): ProjectDocument {
           type: 'transform3d',
           id: uid('node'),
           transformId,
-          x: 580,
-          y: 60,
+          x: 200,
+          y: 40,
           width: 380,
           height: 320,
           zIndex: 3,
@@ -379,8 +378,8 @@ export function createDefaultProject(): ProjectDocument {
           type: 'simViewport',
           id: uid('node'),
           simId,
-          x: 980,
-          y: 40,
+          x: 520,
+          y: 60,
           width: 420,
           height: 340,
           zIndex: 4,
@@ -398,6 +397,21 @@ export function createDefaultProject(): ProjectDocument {
   };
   syncDefaultCameraFromDrapeA(project);
   return project;
+}
+
+/**
+ * A new, independent project with the same contents as `project`.
+ *
+ * New files start from the work in front of you rather than from an empty sheet:
+ * the copy gets a new project id and name, but keeps the patterns, meshes,
+ * arrangements, drapes and cameras. Nothing in the copy references the original,
+ * so editing one never reaches into the other.
+ */
+export function copyProjectAsNew(project: ProjectDocument, name: string): ProjectDocument {
+  const copy = structuredClone(project);
+  copy.id = uid('project');
+  copy.name = name;
+  return copy;
 }
 
 export function downloadProject(project: ProjectDocument): void {

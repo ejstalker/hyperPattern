@@ -31,7 +31,8 @@ import { ViewportShadingControl } from './ViewportShadingControl';
 import type { Environment } from '../render/environment';
 import type { MaterialLibrary } from '../render/materials';
 import type { FabricLibrary } from '../fabrics/library';
-import { renderFabricPalette } from '../fabrics/palette';
+import { renderFabricMenu } from '../fabrics/palette';
+import { fabricModeOf } from '../pattern/fabricRegions';
 import { DEFAULT_MESH_SETTINGS, triangulatePattern } from '../mesh/triangulate';
 import {
   buildIncidentTriangles,
@@ -147,7 +148,7 @@ export class SimViewportRuntime {
   private pointsToggle: HTMLButtonElement | null = null;
   /** Sew tool toggle + the shared edge highlighting / picking behaviour. */
   private sewToggle: HTMLButtonElement | null = null;
-  /** Fabric tool toggle and the palette ribbon it brings up. */
+  /** Fabric tool toggle and the list it hangs underneath. */
   private fabricToggle: HTMLButtonElement | null = null;
   private fabricRibbon: HTMLElement | null = null;
   private fabricEnabled = false;
@@ -978,6 +979,7 @@ export class SimViewportRuntime {
     if (!this.avatarBody) return;
     this.mesh = mesh && mesh.vertices.length >= 3 ? mesh : null;
     this.pattern = pattern ?? null;
+    this.syncFabricMode();
     this.pointOverlay?.close();
     this.cloth?.destroy();
     const usable = !!(mesh && mesh.vertices.length >= 3 && mesh.triangles.length >= 3);
@@ -1105,6 +1107,15 @@ export class SimViewportRuntime {
   }
 
   /**
+   * True when the pattern is present but has produced no mesh yet — a new file
+   * with an empty 2D container. The fallback cloth the engine builds is kept out
+   * of the picture until the first panel exists.
+   */
+  private clothIsEmpty(): boolean {
+    return !!this.pattern && this.pattern.pieces.length === 0;
+  }
+
+  /**
    * Pick the rendered cloth. The center ray stays exact; a small CSS-pixel
    * fallback ring makes thin folds and triangle edges selectable without
    * changing the actual cloth collision geometry.
@@ -1113,7 +1124,7 @@ export class SimViewportRuntime {
     clientX: number,
     clientY: number
   ): ReturnType<ClothSimulator['raycast']> {
-    if (!this.cloth) return null;
+    if (!this.cloth || this.clothIsEmpty()) return null;
     // Fullscreen/node resize can happen between render frames. Keep the camera
     // aspect current before converting this pointer into a ray.
     this.resize();
@@ -1489,7 +1500,7 @@ export class SimViewportRuntime {
     this.hasStepped = true;
     this.cloth.update(true);
     this.camera.update();
-    this.renderer.render(this.cloth, this.camera);
+    this.renderer.render(this.cloth, this.camera, { hideCloth: this.clothIsEmpty() });
     this.syncMoveGizmo();
     this.refreshPointMarkers();
     // The fabric is moving under the highlight, so re-project it every frame.
@@ -1502,7 +1513,7 @@ export class SimViewportRuntime {
     this.resize();
     this.cloth.update(false);
     this.camera.update();
-    this.renderer.render(this.cloth, this.camera);
+    this.renderer.render(this.cloth, this.camera, { hideCloth: this.clothIsEmpty() });
     this.syncMoveGizmo();
     this.refreshPointMarkers();
     if (this.isSewEnabled()) this.sewTool?.sync();
@@ -1549,9 +1560,9 @@ export class SimViewportRuntime {
   }
 
   /**
-   * Fabric tool: a palette of the studio's fabrics, applied to the picked
-   * pieces. Picking and dragging stay exactly as they were — the tool is the
-   * ribbon, not a new way to press the cloth.
+   * Fabric tool: a list of the studio's fabrics under the button, applied to
+   * the picked pieces (or the whole garment in single-fabric mode). Picking and
+   * dragging stay exactly as they were — the tool is the menu.
    */
   private mountFabricToggle(): void {
     this.fabricToggle?.remove();
@@ -1560,7 +1571,7 @@ export class SimViewportRuntime {
     button.className = 'sim-fabric-toggle';
     button.innerHTML = `${FABRIC_ICON}<span>Fabric</span>`;
     button.setAttribute('aria-pressed', 'false');
-    button.title = 'Fabric — pick pieces, then choose a fabric in the ribbon';
+    button.title = 'Fabric — pick pieces, then choose a fabric in the menu';
     button.addEventListener('pointerdown', (e) => e.stopPropagation());
     button.addEventListener('click', (e) => {
       e.preventDefault();
@@ -1569,10 +1580,13 @@ export class SimViewportRuntime {
     });
     (this.toolsColumn ?? this.host).appendChild(button);
     this.fabricToggle = button;
+    this.syncFabricMode();
     this.syncFabricToggle();
   }
 
   setFabricEnabled(enabled: boolean): void {
+    // Regions mode paints from the 2D fabric pieces; this button has nothing to do.
+    if (enabled && this.fabricMode() === 'regions') return;
     this.fabricEnabled = enabled;
     this.syncFabricToggle();
     this.canvas.style.cursor = enabled
@@ -1589,6 +1603,24 @@ export class SimViewportRuntime {
     return this.fabricEnabled;
   }
 
+  private fabricMode(): 'single' | 'piece' | 'regions' {
+    return fabricModeOf(this.pattern);
+  }
+
+  /** Regions mode has no 3D picker: the pattern's fabric pieces own assignment. */
+  private syncFabricMode(): void {
+    const regions = this.fabricMode() === 'regions';
+    if (this.fabricToggle) {
+      this.fabricToggle.hidden = regions;
+      this.fabricToggle.setAttribute('aria-hidden', String(regions));
+    }
+    if (regions && this.fabricEnabled) {
+      this.fabricEnabled = false;
+      this.hideFabricRibbon();
+    }
+    this.syncFabricToggle();
+  }
+
   private syncFabricToggle(): void {
     if (!this.fabricToggle) return;
     this.fabricToggle.classList.toggle('is-active', this.fabricEnabled);
@@ -1600,7 +1632,7 @@ export class SimViewportRuntime {
       const ribbon = document.createElement('div');
       ribbon.className = 'sim-fabric-ribbon';
       ribbon.addEventListener('pointerdown', (e) => e.stopPropagation());
-      this.host.appendChild(ribbon);
+      (this.toolsColumn ?? this.host).appendChild(ribbon);
       this.fabricRibbon = ribbon;
     }
     this.fabricRibbon.hidden = false;
@@ -1613,22 +1645,35 @@ export class SimViewportRuntime {
 
   private refreshFabricRibbon(): void {
     if (!this.fabricRibbon) return;
-    const pieces = [...this.selectedPieceIds]
-      .map((id) => this.pattern?.pieces.find((piece) => piece.id === id))
-      .filter((piece): piece is NonNullable<typeof piece> => !!piece)
-      .map((piece) => ({ id: piece.id, name: piece.name, fabricId: piece.fabricId ?? null }));
-    renderFabricPalette(this.fabricRibbon, this.options.fabrics ?? null, {
-      pieces,
-      emptyLabel: 'Pick a piece',
-      onAssign: (pieceIds, fabricId) => {
-        this.options.onAssignFabric?.(pieceIds, fabricId);
-        this.refreshFabricRibbon();
-      },
-      onAssignOne: (pieceId, fabricId) => {
-        this.options.onAssignFabric?.([pieceId], fabricId);
-        this.refreshFabricRibbon();
-      },
-    });
+    const pieces =
+      this.fabricMode() === 'single'
+        ? this.pattern?.pieces ?? []
+        : [...this.selectedPieceIds]
+            .map((id) => this.pattern?.pieces.find((piece) => piece.id === id))
+            .filter((piece): piece is NonNullable<typeof piece> => !!piece);
+    renderFabricMenu(
+      this.fabricRibbon,
+      this.options.fabrics ?? null,
+      {
+        pieces: pieces.map((piece) => ({
+          id: piece.id,
+          name: piece.name,
+          fabricId: piece.fabricId ?? null,
+        })),
+        emptyLabel: 'Pick a piece',
+        onAssign: (pieceIds, fabricId) => {
+          this.options.onAssignFabric?.(pieceIds, fabricId);
+          this.refreshFabricRibbon();
+        },
+        onAssignOne:
+          this.fabricMode() === 'piece'
+            ? (pieceId, fabricId) => {
+                this.options.onAssignFabric?.([pieceId], fabricId);
+                this.refreshFabricRibbon();
+              }
+            : undefined,
+      }
+    );
   }
 
   /** The fabric physics of a piece, for the cloth builder. */
@@ -1654,6 +1699,7 @@ export class SimViewportRuntime {
    * renderer is told which piece wears what — no remesh, no drape reset.
    */
   refreshFabrics(applyPhysics = true): void {
+    this.syncFabricMode();
     this.syncFabricAssignments();
     if (applyPhysics) {
       this.cloth?.applyFabricPhysics?.((pieceId) => this.fabricPhysicsForPiece(pieceId));

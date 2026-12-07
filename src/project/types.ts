@@ -254,6 +254,32 @@ export type PatternGroup = {
   heightCm: number;
 };
 
+/**
+ * How a pattern chooses fabrics.
+ *
+ * - `single`: one fabric for every piece in the garment.
+ * - `piece`: each piece is assigned from the fabric picked while it is selected.
+ * - `regions`: fabric pieces (rectangles) are drawn over the pattern; each piece
+ *   takes the fabric of the region covering at least half of it.
+ */
+export type FabricAssignmentMode = 'single' | 'piece' | 'regions';
+
+/**
+ * A fabric piece drawn over the pattern in `regions` mode.
+ *
+ * Its box is in pattern centimetres, like the pieces it paints, so it travels
+ * with the frame and scales with the work. `fabricId` names a variant in the
+ * studio fabric library; null means the region deliberately carries no fabric.
+ */
+export type FabricRegion = {
+  id: string;
+  x: number;
+  y: number;
+  widthCm: number;
+  heightCm: number;
+  fabricId: string | null;
+};
+
 export type PatternDocument = {
   id: string;
   name: string;
@@ -266,6 +292,16 @@ export type PatternDocument = {
    * centimetres. Absent means the union of the pieces' own boxes.
    */
   uvSharedBox?: UvBox;
+  /**
+   * How the garment picks its fabrics: one for every piece, one per picked
+   * piece, or painted on with fabric regions. Absent means `single`.
+   */
+  fabricMode?: FabricAssignmentMode;
+  /**
+   * Fabric pieces drawn over the pattern in `regions` mode (see `FabricRegion`).
+   * A piece at least halfway inside a region wears that region's fabric.
+   */
+  fabricRegions?: FabricRegion[];
   /** Drafting reference rulers (see `PatternRuler`). */
   rulers?: PatternRuler[];
   /**

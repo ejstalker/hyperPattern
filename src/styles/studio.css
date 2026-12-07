@@ -714,14 +714,54 @@ optgroup {
   white-space: nowrap;
 }
 
+/* The name side of the header: the view switch, then the view's title. */
+.node-chrome-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+/*
+ * In the fullscreen header the title sits left of the chips, always on show,
+ * and it is the field the view's name is changed in — the same click-and-type
+ * as the project name, so it wears the same kind of wash.
+ */
+.node-title.is-renamable {
+  flex: 0 1 auto;
+  padding: 3px 7px;
+  border-radius: 5px;
+  cursor: text;
+}
+
+.node-title.is-renamable:hover {
+  background: #3a342c;
+}
+
+.node-title.is-renamable:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.node-title-input {
+  flex: 0 1 auto;
+  min-width: 90px;
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 5px;
+  background: var(--panel);
+  color: var(--ink);
+  font: inherit;
+}
+
 .node-fullscreen-tabs {
   display: flex;
   align-items: center;
   gap: 4px;
   min-width: 0;
-  /* Sized to its chips rather than to the bar, so the file menu beside it sits
-     against the title instead of floating in the middle of the chrome. It still
-     shrinks and scrolls when the pipeline is longer than the window. */
+  /* Sized to its chips rather than to the bar; in fullscreen the grid centres
+     it, and it still shrinks and scrolls when the strip is longer than the
+     window. */
   flex: 0 1 auto;
   overflow-x: auto;
   scrollbar-width: thin;
@@ -764,6 +804,34 @@ optgroup {
   gap: 6px;
   margin-left: auto;
   flex-shrink: 0;
+}
+
+/*
+ * Fullscreen chrome is a three-zone bar: the view's name at the left, its chips
+ * in the middle of the bar, the window controls at the right. The two equal
+ * outer columns are what keep the chips centred on the bar rather than on
+ * whatever happens to be left beside them.
+ */
+.node-fullscreen-overlay > .canvas-node > .node-chrome {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center;
+  column-gap: 8px;
+}
+
+.node-fullscreen-overlay .node-chrome-left {
+  grid-column: 1;
+}
+
+.node-fullscreen-overlay .node-fullscreen-tabs {
+  grid-column: 2;
+  justify-self: center;
+}
+
+.node-fullscreen-overlay .node-chrome-right {
+  grid-column: 3;
+  justify-self: end;
+  margin-left: 0;
 }
 
 .node-actions {
@@ -6310,6 +6378,7 @@ body:has(.node-fullscreen-overlay) .text-style-bar {
 .canvas-node:not(.is-expanded) .pattern-avatar-bar,
 .canvas-node:not(.is-expanded) .pattern-point-bar,
 .canvas-node:not(.is-expanded) .pattern-tool-settings,
+.canvas-node:not(.is-expanded) .pattern-fabric-bar,
 .canvas-node:not(.is-expanded) .pattern-block-bar,
 .canvas-node:not(.is-expanded) .pattern-ruler-bar {
   display: none !important;
@@ -6367,7 +6436,8 @@ body:has(.node-fullscreen-overlay) .text-style-bar {
 .node-fullscreen-overlay.is-split > .node-chrome {
   position: static;
   flex: 0 0 auto;
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
   align-items: center;
   gap: 8px;
   padding: 6px 10px;
@@ -6378,10 +6448,11 @@ body:has(.node-fullscreen-overlay) .text-style-bar {
 }
 
 .node-fullscreen-overlay.is-split > .node-chrome .node-fullscreen-tabs {
-  flex: 1 1 auto;
   display: flex;
   align-items: center;
+  justify-content: center;
   gap: 6px;
+  min-width: 0;
   overflow-x: auto;
   scrollbar-width: thin;
 }
@@ -7041,6 +7112,52 @@ body:has(.node-fullscreen-overlay) .text-style-bar {
 
 .studio-toolbar .app-menu button.is-active .app-menu-key {
   color: var(--ink);
+}
+
+/* Recent projects: a row that cascades into the saved projects. The submenu is
+   a child of the row, so crossing the gap into it keeps the row hovered. */
+.app-menu-recent {
+  position: relative;
+}
+
+.app-menu-caret {
+  color: var(--muted);
+  font: 11px var(--mono);
+}
+
+.studio-toolbar .app-menu .app-submenu {
+  top: -6px;
+  /* Flush with the row: a gap would drop the hover while the pointer crosses it. */
+  left: 100%;
+  min-width: 236px;
+  max-width: 320px;
+  display: none;
+}
+
+.studio-toolbar .app-menu .app-menu-recent:hover > .app-submenu,
+.studio-toolbar .app-menu .app-menu-recent.is-open > .app-submenu {
+  display: flex;
+}
+
+.studio-toolbar .app-menu .app-submenu[hidden] {
+  display: none !important;
+}
+
+.app-menu-note {
+  padding: 6px 8px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.studio-toolbar .app-menu .app-submenu .doc-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.studio-toolbar .app-menu button.is-current {
+  color: var(--accent);
 }
 
 /* ── File menu beside the file's name ────────────────────────────────────────
@@ -8209,9 +8326,9 @@ textarea:focus-visible {
 }
 
 .pattern-settings-set-fabric {
-  flex-direction: column;
-  align-items: stretch;
-  gap: 6px;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
 }
 
 .fabric-palette-head {
@@ -8350,19 +8467,167 @@ textarea:focus-visible {
   color: var(--muted);
 }
 
-/* The 3D viewports' ribbon sits clear of the tool column and the gnomon. */
-.sim-fabric-ribbon {
+/* ── The pattern's fabric bar ──────────────────────────────────────────────
+   The Fabric tool's picker along the bottom middle, where the work it paints is
+   in reach and the mode ribbon stays in the top-left corner. */
+.pattern-fabric-bar {
   position: absolute;
   left: 50%;
-  top: 52px;
+  bottom: var(--node-bottom-inset, 10px);
   transform: translateX(-50%);
-  z-index: 8;
-  max-height: calc(100% - 120px);
+  z-index: 27;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: max-content;
+  max-width: calc(100% - 16px);
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: var(--bg-elev);
+  box-shadow: 0 5px 18px rgba(0, 0, 0, 0.35);
+  font: 11px var(--mono);
+  color: var(--ink);
+  pointer-events: auto;
+}
+
+.pattern-fabric-bar[hidden] {
+  display: none !important;
+}
+
+.pattern-fabric-bar-title {
+  flex: 0 0 auto;
+  font-weight: 800;
+  color: var(--muted);
+}
+
+.pattern-fabric-bar-count,
+.pattern-fabric-bar-hint {
+  flex: 0 0 auto;
+  color: var(--muted);
+  font-size: 10px;
+  white-space: nowrap;
+}
+
+.pattern-fabric-bar-picker {
+  position: relative;
+  flex: 0 0 auto;
+  width: min(58vw, 640px);
+  min-width: 0;
+  max-width: min(58vw, 640px);
+}
+
+.pattern-fabric-more-menu {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 6px);
+  z-index: 3;
+  width: max-content;
+  min-width: 210px;
+  max-width: min(320px, calc(100vw - 40px));
+  max-height: min(50vh, 420px);
   overflow: auto;
-  padding: 7px 10px;
+  padding: 4px;
   border: 1px solid var(--border);
-  border-radius: 8px;
-  background: rgba(28, 26, 23, 0.94);
+  border-radius: 6px;
+  background: rgba(28, 26, 23, 0.98);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  scrollbar-width: thin;
+}
+
+.pattern-fabric-bar-delete {
+  flex: 0 0 auto;
+  padding: 3px 8px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--panel);
+  color: var(--ink);
+  font: inherit;
+  cursor: pointer;
+}
+
+.pattern-fabric-bar-delete:hover {
+  border-color: var(--accent);
+}
+
+.fabric-ribbon {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.fabric-ribbon .fabric-chip {
+  flex: 0 0 auto;
+}
+
+.fabric-ribbon .fabric-chip[hidden] {
+  display: none !important;
+}
+
+.fabric-chip-more {
+  border-style: dashed;
+  color: var(--muted);
+}
+
+.fabric-chip-more:hover:not(:disabled) {
+  color: var(--ink);
+}
+
+/*
+ * Fabric pieces over the pattern: translucent boxes filled with their fabric,
+ * with the corner grips that scale them and the label that names them.
+ */
+.pattern-fabric-region {
+  cursor: move;
+}
+
+.pattern-fabric-region.is-preview {
+  fill: rgba(196, 92, 38, 0.16);
+  stroke: var(--accent);
+  stroke-width: 1.5px;
+  stroke-dasharray: 5 4;
+  pointer-events: none;
+}
+
+.pattern-fabric-region-label {
+  fill: var(--ink);
+  stroke: var(--bg);
+  paint-order: stroke;
+  font-family: var(--font);
+  font-weight: 600;
+  pointer-events: none;
+}
+
+.pattern-fabric-region-handle {
+  fill: var(--bg-elev);
+  stroke: var(--ink);
+  stroke-width: 1px;
+}
+
+.pattern-fabric-region-handle.is-nw,
+.pattern-fabric-region-handle.is-se {
+  cursor: nwse-resize;
+}
+
+.pattern-fabric-region-handle.is-ne,
+.pattern-fabric-region-handle.is-sw {
+  cursor: nesw-resize;
+}
+
+/* The 3D picker hangs under the Fabric button, in the viewport's tool column. */
+.sim-fabric-ribbon {
+  position: static;
+  z-index: 8;
+  width: max-content;
+  min-width: 190px;
+  max-width: min(280px, calc(100vw - 40px));
+  max-height: min(60vh, 430px);
+  overflow: auto;
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: rgba(28, 26, 23, 0.97);
   color: var(--ink);
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
 }
@@ -8371,7 +8636,104 @@ textarea:focus-visible {
   display: none !important;
 }
 
-/* On the board a 3D viewport is a thumbnail; the fabric palette belongs to the
+.sim-fabric-toggle[hidden] {
+  display: none !important;
+}
+
+/* One vertical list: every fabric a row, so it reads like a menu under the
+   button rather than a palette floating over the viewport. */
+.fabric-menu {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.fabric-menu-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 6px 4px;
+}
+
+.fabric-menu-title {
+  color: var(--muted);
+  font: 800 10px var(--mono);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.fabric-menu-count {
+  margin-left: auto;
+  color: var(--muted);
+  font: 10px var(--mono);
+}
+
+.fabric-menu-type {
+  padding: 5px 6px 2px;
+  color: var(--muted);
+  font: 9px var(--mono);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.fabric-menu-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 3px 6px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--ink);
+  font: 11px var(--font);
+  text-align: left;
+  cursor: pointer;
+}
+
+.fabric-menu-row:hover:not(:disabled) {
+  background: var(--hover);
+}
+
+.fabric-menu-row.is-active {
+  background: rgba(212, 160, 23, 0.18);
+  color: #f1cf65;
+}
+
+.fabric-menu-row:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.fabric-menu-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fabric-menu-piece {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px 6px;
+}
+
+.fabric-menu-piece > span {
+  color: var(--muted);
+  font: 10px var(--mono);
+}
+
+.fabric-menu-piece select {
+  width: 100%;
+  padding: 2px 4px;
+  border-radius: 4px;
+  background: var(--panel);
+  color: var(--ink);
+  font: 10px var(--mono);
+}
+
+/* On the board a 3D viewport is a thumbnail; the fabric menu belongs to the
    full screen (or split) view where there is room for it, beside the tools. */
 .node-simViewport:not(.is-expanded) .sim-fabric-toggle,
 .node-transform3d:not(.is-expanded) .sim-fabric-toggle,

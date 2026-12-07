@@ -1407,7 +1407,11 @@ export class Renderer {
         pass.draw(3);
     }
 
-    render(cloth: RenderableCloth, camera: Camera): void {
+    render(
+        cloth: RenderableCloth,
+        camera: Camera,
+        options: { hideCloth?: boolean } = {}
+    ): void {
         // A moved blur slider rebuilds the background's Gaussian before any
         // pass is encoded — the light probe itself is untouched.
         this.environment?.prepareBackground();
@@ -1611,9 +1615,12 @@ export class Renderer {
             return;
         }
 
+        // An empty pattern has no cloth to show: the viewport keeps its avatar,
+        // background and floor, and the fabric appears with the first panel.
+        const hideCloth = options.hideCloth === true;
         // Wireframe mode draws the mesh edges only: seeing through the fabric is
         // the whole point of the mode.
-        const drawFill = this.shading !== 'wireframe';
+        const drawFill = !hideCloth && this.shading !== 'wireframe';
         /**
          * The dimmed half of the cloth draws last, over everything else: it does
          * not write depth, so anything drawn after it would cover it up. Filled
@@ -1682,7 +1689,11 @@ export class Renderer {
 
         // The wireframe overlay: either the debug overlay the demo page asks for,
         // or the whole point of the wireframe shading mode.
-        if ((this.wireframeMode || this.shading === 'wireframe') && this.wireframePipeline) {
+        if (
+            !hideCloth &&
+            (this.wireframeMode || this.shading === 'wireframe') &&
+            this.wireframePipeline
+        ) {
             const wireframeBuffers = cloth.getWireframeBuffers();
             const wireframeEdges = wireframeBuffers
                 ? null
@@ -1758,7 +1769,8 @@ export class Renderer {
         // Wireframe mode shows the mesh against empty space: a lit sphere and a
         // floor under the wires only compete with them. The overlays further down
         // (seam lines, quadrant grid) still draw, so the tools keep working.
-        const showScene = this.shading !== 'wireframe';
+        // With no cloth at all there are no wires either, so the scene stays.
+        const showScene = hideCloth || this.shading !== 'wireframe';
 
         // Render ground (sphere) — dedicated object buffers so cloth stays correctly lit
         const ground = showScene ? cloth.getGround() : null;
