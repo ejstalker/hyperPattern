@@ -192,6 +192,29 @@ describe('PatternCloth ghost pieces', () => {
     ).toBeGreaterThan(0);
   });
 
+  it('publishes sheer opacity for the pieces wearing it', () => {
+    const cloth = makeCloth();
+    const alphaBuffer = cloth.getAlphaBuffer()!;
+    const lastAlpha = () => {
+      for (let i = writes.length - 1; i >= 0; i--) {
+        if (writes[i].buffer === alphaBuffer) return writes[i].data;
+      }
+      return null;
+    };
+    const ids = cloth.getVertexPieceIds();
+
+    cloth.setPieceOpacities(new Map([['left', 0.4]]));
+    expect(cloth.hasTranslucentPieces()).toBe(true);
+    const dimmed = lastAlpha()!;
+    ids.forEach((id, index) => {
+      expect(dimmed[index]).toBeCloseTo(id === 'left' ? 0.4 : 1, 5);
+    });
+
+    cloth.setPieceOpacities(new Map());
+    expect(cloth.hasTranslucentPieces()).toBe(false);
+    expect(Array.from(lastAlpha()!)).toEqual(ids.map(() => 1));
+  });
+
   it('publishes per-vertex opacity for frozen and ghosted pieces', () => {
     const cloth = makeCloth();
     const alphaBuffer = cloth.getAlphaBuffer()!;

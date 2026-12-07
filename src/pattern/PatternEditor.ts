@@ -3532,6 +3532,11 @@ export class PatternEditor {
       this.dropMeasureSession();
     }
     if (!this.measureInteractive()) this.measureHoverId = null;
+    // Edge picking belongs to the Move tool; walking away drops the edge in hand.
+    if (tool !== 'move') {
+      this.allowanceHover = null;
+      this.allowanceEdge = null;
+    }
     // A tether belongs to the Move tool in hand: walking away drops it.
     if (tool !== 'move') this.clearOrbit();
     this.syncRulerToolbar();
@@ -4918,7 +4923,10 @@ export class PatternEditor {
     }
 
     for (const piece of this.pattern.pieces) {
-      this.drawPiece(piece);
+      // The Fabric tool reads the sheet as cloth rather than as points: its
+      // pieces carry edge lengths and the allowance, like display view, but no
+      // control points to grab while the ribbon is choosing what they wear.
+      this.drawPiece(piece, this.tool === 'fabric' ? 'display' : 'full');
     }
 
     this.drawSeamAllowances();
@@ -6559,6 +6567,15 @@ export class PatternEditor {
         path.setAttribute('fill', 'none');
       }
       path.dataset.pieceId = piece.id;
+      // Fabric picked by piece: the points are hidden with the rest of the
+      // chrome, so the piece outline carries the selection instead.
+      if (
+        this.tool === 'fabric' &&
+        this.fabricMode() === 'piece' &&
+        pieceRings(piece).some((ring) => ring.some((pt) => this.selectedIds.has(pt.id)))
+      ) {
+        path.classList.add('is-fabric-selected');
+      }
       this.svg.appendChild(path);
     }
     if (mark === 'display') {
@@ -13138,9 +13155,11 @@ export class PatternEditor {
    */
   private drawSeamAllowances(each?: (piece: PatternPiece) => void): void {
     // Hicon shows the allowance whether or not the allowance tool is in hand:
-    // it is one of the three things that mode draws. The picking that the tool
-    // adds stays behind `allowanceOn` — a projection is not a drafting session.
-    if (!this.allowanceOn && !this.hiconOn) return;
+    // it is one of the three things that mode draws. The Fabric tool reads the
+    // finished cloth too, so it shows the allowance without turning the edge
+    // picker on. The picking that the allowance tool adds stays behind
+    // `allowanceOn` — a projection is not a drafting session.
+    if (!this.allowanceOn && !this.hiconOn && this.tool !== 'fabric') return;
     for (const piece of this.pattern.pieces) {
       // Display view draws each ring through the piece's own arrangement, so the
       // allowance travels with the piece it belongs to.

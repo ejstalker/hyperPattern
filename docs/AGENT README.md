@@ -147,6 +147,16 @@ If you see “WebGPU is not supported,” update the browser and confirm WebGPU 
   **variants** carry the look (colour, roughness, metallic and an optional albedo image). The library
   ships with Silk, Linen and Wool, each with two variants, and persists in `localStorage` beside the
   scene materials.
+- A variant can be made **sheer** with the toggle in its editor and an opacity slider (0.05–1.00);
+  the value is per piece, applied to the cloth's per-vertex alpha on both CPU and GPU drapes, and
+  drawn in the renderer's blended pass. Ghosted (25 %) and frozen (75 %) pieces still take their own
+  opacity, so a sheer fabric does not hide the pose tools.
+- The fabric editor's right-hand **Preview** column renders a generated 41×41 rectangle draped over a
+  sphere, lit by the same shared HDRI as the viewports. The collision sphere itself is not drawn, so
+  the cloth's folds and silhouette stay readable. Left-drag orbits and the wheel zooms the preview;
+  the HDRI menu switches the studio environment for every viewport. **Save static mesh** downloads the
+  drape as `fabric-drape.obj` (metres, triangles) — the example mesh is procedural and cached, not a
+  checked-in asset.
 - A piece's fabric variant is `PatternPiece.fabricId`; it survives copies, mirrors, cuts and the
   project file. The **Fabric** tool (key **F** in 2D, the Fabric button in either 3D viewport) has
   three workflows, chosen in the top-left ribbon:
@@ -163,11 +173,13 @@ If you see “WebGPU is not supported,” update the browser and confirm WebGPU 
     keep their existing assignment. Dragging or deleting a rectangle lets go of the pieces it painted
     unless another rectangle still covers them. The 3D Fabric button is hidden in this mode.
   All three 2D bars share the quick row: the active fabric leads, the next few fill the remaining
-  space, and **More…** lists the whole library. The 3D Fabric button's menu hangs under the button as
-  a single-column list; in **Single fabric** it applies to all pieces, and in **Pattern piece** to the
-  picked ones, with per-piece rows when several are picked. `PatternDocument.fabricMode` and
-  `fabricRegions` are saved with the pattern; region boxes are pattern centimetres, and their fabrics
-  are written onto the covered pieces (`fabricId`).
+  space, and **More…** lists the whole library. While the Fabric tool is in hand the pattern is drawn
+  like display view — no control points, with the seam allowance shown — and picked pieces are
+  outlined so the ribbon still says what it will dress. The 3D Fabric button's menu hangs under the
+  button as a single-column list; in **Single fabric** it applies to all pieces, and in **Pattern
+  piece** to the picked ones, with per-piece rows when several are picked. `PatternDocument.fabricMode`
+  and `fabricRegions` are saved with the pattern; region boxes are pattern centimetres, and their
+  fabrics are written onto the covered pieces (`fabricId`).
 - Physics are baked once per build: `buildClothTopology` writes a mass multiplier per particle and a
   stiffness multiplier per stretch/bend constraint from the piece's fabric. Changing an assignment
   calls `applyFabricPhysics`, which re-bakes masses and spring constants in place on both the CPU and

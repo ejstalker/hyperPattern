@@ -38,10 +38,18 @@ export type FabricVariant = {
   color: [number, number, number];
   roughness: number;
   metallic: number;
+  /** Sheer cloth lets what is behind it show through, at `opacity`. */
+  sheer?: boolean;
+  /** How opaque sheer cloth is: 0.05 is a whisper, 1 is solid. */
+  opacity?: number;
   /** Albedo image as a data URL, and the file name for the library UI. */
   albedoImage?: string;
   albedoImageName?: string;
 };
+
+/** The range the sheer slider offers, and the value a new sheer variant starts at. */
+export const MIN_SHEER_OPACITY = 0.05;
+export const DEFAULT_SHEER_OPACITY = 0.45;
 
 export type FabricLibraryData = {
   types: FabricType[];
@@ -181,6 +189,16 @@ export function normalizeFabricVariant(
     color: clampColor(value?.color, fallback?.color ?? [0.8, 0.8, 0.8]),
     roughness: clamp01(value?.roughness as number, fallback?.roughness ?? 0.8),
     metallic: clamp01(value?.metallic as number, fallback?.metallic ?? 0),
+    sheer: value?.sheer === true || (fallback?.sheer === true && value?.sheer !== false),
+    opacity: Math.min(
+      1,
+      Math.max(
+        MIN_SHEER_OPACITY,
+        typeof value?.opacity === 'number' && Number.isFinite(value.opacity)
+          ? value.opacity
+          : fallback?.opacity ?? DEFAULT_SHEER_OPACITY
+      )
+    ),
   };
   if (typeof value?.albedoImage === 'string' && value.albedoImage.length > 0) {
     variant.albedoImage = value.albedoImage;
@@ -349,6 +367,8 @@ export class FabricLibrary {
       color: [0.78, 0.74, 0.68],
       roughness: 0.8,
       metallic: 0,
+      sheer: false,
+      opacity: DEFAULT_SHEER_OPACITY,
     };
     this.variants.push(variant);
     this.touch();
@@ -391,6 +411,13 @@ export class FabricLibrary {
     }
     if (patch.metallic != null) {
       variant.metallic = clamp01(patch.metallic, variant.metallic);
+    }
+    if (patch.sheer != null) variant.sheer = patch.sheer === true;
+    if (patch.opacity != null) {
+      variant.opacity = Math.min(
+        1,
+        Math.max(MIN_SHEER_OPACITY, Number.isFinite(patch.opacity) ? patch.opacity : DEFAULT_SHEER_OPACITY)
+      );
     }
     if (patch.albedoImage !== undefined) {
       if (patch.albedoImage) variant.albedoImage = patch.albedoImage;

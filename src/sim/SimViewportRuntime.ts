@@ -995,6 +995,7 @@ export class SimViewportRuntime {
       (pieceId) => this.fabricPhysicsForPiece(pieceId)
     );
     this.syncFabricAssignments();
+    this.syncFabricOpacities();
     // Markers and their outward orientation must be sampled from the rest pose,
     // before any saved drape is applied on top.
     this.computePointMarkers();
@@ -1694,6 +1695,19 @@ export class SimViewportRuntime {
     this.renderer.setFabricAssignments(assignments);
   }
 
+  /** Sheer fabric opacity, per piece, for the cloth's alpha buffer. */
+  private syncFabricOpacities(): void {
+    const opacities = new Map<string, number>();
+    const fabrics = this.options.fabrics ?? null;
+    if (fabrics) {
+      for (const piece of this.pattern?.pieces ?? []) {
+        const variant = fabrics.variantById(piece.fabricId);
+        if (variant?.sheer) opacities.set(piece.id, variant.opacity ?? 1);
+      }
+    }
+    this.cloth?.setPieceOpacities?.(opacities);
+  }
+
   /**
    * The library or an assignment changed. Physics are re-baked in place and the
    * renderer is told which piece wears what — no remesh, no drape reset.
@@ -1701,6 +1715,7 @@ export class SimViewportRuntime {
   refreshFabrics(applyPhysics = true): void {
     this.syncFabricMode();
     this.syncFabricAssignments();
+    this.syncFabricOpacities();
     if (applyPhysics) {
       this.cloth?.applyFabricPhysics?.((pieceId) => this.fabricPhysicsForPiece(pieceId));
     }

@@ -124,8 +124,10 @@ export interface ClothSimulator extends ClothRenderExtras {
   applyFabricPhysics?(
     fabricForPiece: (pieceId: string) => FabricPhysics | null
   ): void;
-  /** Per-vertex opacity (one f32 per vertex) for frozen / ghosted pieces. */
+  /** Per-vertex opacity (one f32 per vertex) for frozen, ghosted or sheer pieces. */
   getAlphaBuffer?(): GPUBuffer | null;
+  /** Set sheer fabric opacity by piece; missing entries are opaque. */
+  setPieceOpacities?(opacities: ReadonlyMap<string, number>): void;
   /** True while some piece is not fully opaque, so the blended pass is needed. */
   hasTranslucentPieces?(): boolean;
   setStrainMapEnabled?(enabled: boolean): void;

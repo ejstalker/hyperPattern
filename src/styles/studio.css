@@ -2564,6 +2564,12 @@ optgroup {
   stroke: var(--block-tint);
 }
 
+/* Fabric tool, piece by piece: no control points are drawn, so the outline says
+   which pieces the ribbon is about to dress. */
+.pattern-fill.is-fabric-selected {
+  stroke: #6ea8fe;
+}
+
 /* The dotted container drawn around a block that drafts more than one piece. */
 .pattern-block-outline {
   fill: none;
@@ -7985,7 +7991,7 @@ textarea:focus-visible {
 /* ------------------------------------------------------------------------- */
 
 .fabric-modal {
-  width: min(860px, 94vw);
+  width: min(1180px, 96vw);
   height: min(720px, 88vh);
   display: flex;
   flex-direction: column;
@@ -7995,7 +8001,7 @@ textarea:focus-visible {
   flex: 1;
   min-height: 0;
   display: grid;
-  grid-template-columns: 220px 1fr;
+  grid-template-columns: 220px minmax(0, 1fr) 320px;
 }
 
 .fabric-types {
@@ -8118,10 +8124,145 @@ textarea:focus-visible {
   gap: 18px;
 }
 
+/* The live sample keeps its own column, so looking at the cloth does not push
+   the physics and variant controls down the page. */
+.fabric-preview-column {
+  min-height: 0;
+  overflow: auto;
+  padding: 14px 16px 20px;
+  border-left: 1px solid var(--border);
+  background: color-mix(in srgb, var(--bg) 45%, transparent);
+  display: flex;
+  flex-direction: column;
+}
+
+.fabric-preview-column .fabric-list-head {
+  padding: 0 0 2px;
+}
+
+@media (max-width: 900px) {
+  .fabric-layout {
+    grid-template-columns: 180px minmax(0, 1fr);
+  }
+
+  .fabric-preview-column {
+    grid-column: 1 / -1;
+    border-left: 0;
+    border-top: 1px solid var(--border);
+  }
+}
+
 .fabric-section {
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+
+/* The live material sample: a draped cloth over a sphere under the shared HDRI. */
+.fabric-preview {
+  gap: 8px;
+}
+
+.fabric-preview-status {
+  font: 10px var(--mono);
+  letter-spacing: normal;
+  text-transform: none;
+  color: var(--muted);
+}
+
+.fabric-preview-stage {
+  position: relative;
+  height: 240px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
+  background: #15130f;
+}
+
+.fabric-preview-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  touch-action: none;
+}
+
+.fabric-preview-empty {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  text-align: center;
+  font: 11px var(--mono);
+  color: var(--muted);
+  background: rgba(21, 19, 15, 0.88);
+}
+
+.fabric-preview-empty[hidden] {
+  display: none;
+}
+
+.fabric-preview-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.fabric-preview-hdri {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.fabric-preview-hdri select {
+  max-width: 240px;
+  padding: 4px 6px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--panel);
+  color: var(--ink);
+  font: 11px var(--mono);
+}
+
+.fabric-preview-controls button {
+  padding: 5px 9px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--panel);
+  color: var(--ink);
+  font: 11px var(--mono);
+  cursor: pointer;
+}
+
+.fabric-preview-controls button:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+
+.fabric-sheer {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.fabric-sheer-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  color: var(--ink);
+  cursor: pointer;
+}
+
+.fabric-sheer-toggle input {
+  accent-color: var(--accent);
+}
+
+.fabric-slider.is-disabled {
+  opacity: 0.45;
 }
 
 .fabric-note {

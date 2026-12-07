@@ -18,9 +18,10 @@ import { Environment, shadingModeLabel, type ShadingMode } from './render/enviro
 import { cylinderGeometry } from './render/cylinder';
 import { MaterialLibrary, PEDESTAL_DARKENING, type MaterialParams } from './render/materials';
 import { FabricLibrary, materialForVariant } from './fabrics/library';
+import type { StaticFabricCloth } from './fabrics/previewCloth';
 import type { ClothFloor } from './sim/ClothSimulator';
 
-export type RenderableCloth = Cloth | SimpleCloth | ClothSimulator;
+export type RenderableCloth = Cloth | SimpleCloth | ClothSimulator | StaticFabricCloth;
 
 /** The PBR floor pedestal is 12 inches tall. */
 const CYLINDER_HEIGHT_WORLD = inchesToOrbitWorld(12);

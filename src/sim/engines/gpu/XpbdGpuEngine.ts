@@ -275,6 +275,8 @@ export class XpbdGpuEngine implements ClothSimulator {
   /** Per-vertex opacity for the renderer (see `updatePieceAlpha`). */
   private alphaData!: Float32Array;
   private alphaBuffer!: GPUBuffer;
+  /** Sheer fabric opacity by piece; a missing entry is fully opaque. */
+  private pieceOpacities = new Map<string, number>();
   private stretchEdges: StrainEdge[] = [];
   private strainMapEnabled = false;
   private indexBuffer!: GPUBuffer;
@@ -2120,7 +2122,7 @@ export class XpbdGpuEngine implements ClothSimulator {
       const piece = this.vertexPieceIds[i]!;
       if (this.ghostedPieceIds.has(piece)) this.alphaData[i] = GHOSTED_PIECE_OPACITY;
       else if (this.frozenPieceIds.has(piece)) this.alphaData[i] = FROZEN_PIECE_OPACITY;
-      else this.alphaData[i] = 1;
+      else this.alphaData[i] = this.pieceOpacities.get(piece) ?? 1;
     }
     this.writeBuf(this.alphaBuffer, this.alphaData);
   }
@@ -2129,9 +2131,19 @@ export class XpbdGpuEngine implements ClothSimulator {
     return this.alphaBuffer ?? null;
   }
 
+  /** Sheer fabric opacity by piece; a missing entry is fully opaque. */
+  setPieceOpacities(opacities: ReadonlyMap<string, number>): void {
+    this.pieceOpacities = new Map(opacities);
+    this.updatePieceAlpha();
+  }
+
   /** True while any piece is dimmed, so the renderer needs its blended pass. */
   hasTranslucentPieces(): boolean {
-    return this.ghostedPieceIds.size > 0 || this.frozenPieceIds.size > 0;
+    if (this.ghostedPieceIds.size > 0 || this.frozenPieceIds.size > 0) return true;
+    for (const opacity of this.pieceOpacities.values()) {
+      if (opacity < 0.999) return true;
+    }
+    return false;
   }
 
   setDragging(dragging: boolean): void {

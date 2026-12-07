@@ -97,6 +97,22 @@ describe('fabric library', () => {
     expect(library.variantById('wool-camel')!.albedoImage).toBeUndefined();
   });
 
+  it('keeps sheer opacity within the readable range', () => {
+    const library = new FabricLibrary(DEFAULT_FABRIC_LIBRARY);
+    expect(library.variantById('silk-ivory')!.sheer).toBe(false);
+    library.updateVariant('silk-ivory', { sheer: true, opacity: 0.32 });
+    const variant = library.variantById('silk-ivory')!;
+    expect(variant.sheer).toBe(true);
+    expect(variant.opacity).toBe(0.32);
+    library.updateVariant('silk-ivory', { opacity: 0 });
+    expect(library.variantById('silk-ivory')!.opacity).toBe(0.05);
+    library.updateVariant('silk-ivory', { opacity: 7 });
+    expect(library.variantById('silk-ivory')!.opacity).toBe(1);
+    const copy = library.duplicateVariant('silk-ivory')!;
+    expect(copy.sheer).toBe(true);
+    expect(copy.opacity).toBe(1);
+  });
+
   it('marks only physics edits for a cloth re-bake', () => {
     const library = new FabricLibrary(DEFAULT_FABRIC_LIBRARY);
     const before = library.physicsRevision;

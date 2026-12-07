@@ -6,19 +6,28 @@
  * variant, so wool pieces can differ in colour while draping alike.
  */
 import {
+  DEFAULT_SHEER_OPACITY,
   FabricLibrary,
+  MIN_SHEER_OPACITY,
   fabricColorFromHex,
   fabricColorHex,
   loadFabricLibrary,
   type FabricType,
   type FabricVariant,
 } from '../fabrics/library';
+import type { FabricPreviewHandle } from '../fabrics/FabricPreview';
 import { imageFileToDataUrl } from '../render/imageDataUrl';
 
 export type FabricsModalCallbacks = {
   onClose: () => void;
   /** Fired after any library change, so open viewports can repaint. */
   onChange?: (library: FabricLibrary) => void;
+  /** Build the live material preview; null when WebGPU is not available. */
+  attachPreview?: (
+    canvas: HTMLCanvasElement,
+    variant: FabricVariant,
+    setStatus: (text: string) => void
+  ) => Promise<FabricPreviewHandle | null>;
 };
 
 function escapeHtml(text: string): string {
@@ -36,6 +45,8 @@ export class FabricsModal {
   private activeTypeId: string | null = null;
   private activeVariantId: string | null = null;
   private notifyTimer: ReturnType<typeof setTimeout> | null = null;
+  private preview: FabricPreviewHandle | null = null;
+  private previewToken = 0;
 
   constructor(root: HTMLElement, callbacks: FabricsModalCallbacks) {
     this.root = root;
@@ -55,6 +66,9 @@ export class FabricsModal {
   }
 
   close(): void {
+    this.previewToken += 1;
+    this.preview?.destroy();
+    this.preview = null;
     if (this.notifyTimer) {
       clearTimeout(this.notifyTimer);
       this.notifyTimer = null;
@@ -88,6 +102,9 @@ export class FabricsModal {
     if (!library || !type) return;
     const variants = library.variantsOf(type.id);
     const variant = this.activeVariant;
+    this.previewToken += 1;
+    this.preview?.destroy();
+    this.preview = null;
     this.root.hidden = false;
     this.root.innerHTML = `
       <div class="studio-modal-backdrop" data-modal-dismiss>
@@ -187,6 +204,21 @@ export class FabricsModal {
                   ${this.variantSlider('roughness', 'Roughness', variant.roughness)}
                   ${this.variantSlider('metallic', 'Metallic', variant.metallic)}
                 </div>
+                <div class="fabric-sheer">
+                  <label class="fabric-sheer-toggle">
+                    <input type="checkbox" data-variant-sheer ${variant.sheer ? 'checked' : ''} />
+                    <span>Sheer</span>
+                  </label>
+                  ${this.variantSlider(
+                    'opacity',
+                    'Opacity',
+                    variant.opacity ?? DEFAULT_SHEER_OPACITY,
+                    MIN_SHEER_OPACITY,
+                    1,
+                    0.01,
+                    variant.sheer !== true
+                  )}
+                </div>
                 <div class="fabric-texture">
                   <span class="fabric-texture-label">Texture</span>
                   ${
@@ -212,11 +244,76 @@ export class FabricsModal {
                   : ''
               }
             </section>
+            <aside class="fabric-preview-column" aria-label="Fabric preview">
+              <div class="fabric-section fabric-preview">
+                <div class="fabric-list-head">
+                  <span>Preview</span>
+                  <span class="fabric-preview-status" data-preview-status></span>
+                </div>
+                <div class="fabric-preview-stage">
+                  <canvas class="fabric-preview-canvas" aria-label="Fabric preview" title="Drag to orbit · scroll to zoom"></canvas>
+                  <span class="fabric-preview-empty" data-preview-empty>${variant ? 'Preparing 3D preview…' : 'Add a variant to preview its cloth'}</span>
+                </div>
+                <div class="fabric-preview-controls">
+                  <label class="fabric-preview-hdri">
+                    <span>HDRI</span>
+                    <select data-preview-hdri aria-label="Preview HDRI"${variant ? '' : ' disabled'}></select>
+                  </label>
+                  <button type="button" data-preview-save title="Download the draped cloth as a static OBJ"${variant ? '' : ' disabled'}>Save static mesh</button>
+                </div>
+                <p class="fabric-note">A rectangular cloth draped over a sphere, lit by the selected HDRI. Drag to orbit, scroll to zoom; saving writes the example drape as an OBJ.</p>
+              </div>
+            </aside>
           </div>
         </div>
       </div>
     `;
     this.bind();
+    if (variant) void this.attachPreview(variant);
+  }
+
+  /** The live 3D material preview; the host owns the GPU and shared HDRI. */
+  private async attachPreview(variant: FabricVariant): Promise<void> {
+    const canvas = this.root.querySelector<HTMLCanvasElement>('.fabric-preview-canvas');
+    const select = this.root.querySelector<HTMLSelectElement>('[data-preview-hdri]');
+    const status = (text: string): void => {
+      const el = this.root.querySelector<HTMLElement>('[data-preview-empty]');
+      if (!el) return;
+      el.textContent = text;
+      el.hidden = !text;
+    };
+    if (!canvas || !this.callbacks.attachPreview) {
+      status('3D preview unavailable');
+      if (select) select.disabled = true;
+      return;
+    }
+    const token = ++this.previewToken;
+    try {
+      const handle = await this.callbacks.attachPreview(canvas, variant, status);
+      if (token !== this.previewToken) {
+        handle?.destroy();
+        return;
+      }
+      this.preview = handle;
+      if (!handle) {
+        status('3D preview unavailable');
+        if (select) select.disabled = true;
+        return;
+      }
+      status('');
+      const files = await handle.hdris();
+      if (token !== this.previewToken || !select) return;
+      select.innerHTML = `<option value="">No HDRI</option>${files
+        .map((file) => `<option value="${escapeHtml(file)}">${escapeHtml(file.replace(/\.\w+$/, ''))}</option>`)
+        .join('')}`;
+      select.value = handle.currentHdri() ?? '';
+      select.disabled = false;
+    } catch {
+      if (token === this.previewToken) {
+        status('3D preview unavailable');
+        if (select) select.disabled = true;
+      }
+    }
   }
 
   private physicsField(
@@ -238,11 +335,21 @@ export class FabricsModal {
       </label>`;
   }
 
-  private variantSlider(field: 'roughness' | 'metallic', label: string, value: number): string {
+  private variantSlider(
+    field: 'roughness' | 'metallic' | 'opacity',
+    label: string,
+    value: number,
+    min = 0,
+    max = 1,
+    step = 0.01,
+    disabled = false
+  ): string {
     return `
-      <label class="fabric-slider">
+      <label class="fabric-slider${disabled ? ' is-disabled' : ''}">
         <span class="fabric-slider-label">${label}</span>
-        <input type="range" data-variant-slider="${field}" min="0" max="1" step="0.01" value="${value}" />
+        <input type="range" data-variant-slider="${field}" min="${min}" max="${max}" step="${step}" value="${value}"${
+          disabled ? ' disabled' : ''
+        } />
         <span class="fabric-slider-value">${value.toFixed(2)}</span>
       </label>`;
   }
@@ -373,16 +480,45 @@ export class FabricsModal {
         '.fabric-variant-tab.is-active .fabric-swatch'
       );
       if (swatch) swatch.style.background = color.value;
+      this.preview?.setVariant(variant);
+      this.notify();
+    });
+    const sheer = this.root.querySelector<HTMLInputElement>('[data-variant-sheer]');
+    sheer?.addEventListener('change', () => {
+      library.updateVariant(variant.id, { sheer: sheer.checked });
+      const opacity = this.root.querySelector<HTMLInputElement>(
+        '[data-variant-slider="opacity"]'
+      );
+      if (opacity) {
+        opacity.disabled = !sheer.checked;
+        opacity.parentElement?.classList.toggle('is-disabled', !sheer.checked);
+      }
+      this.preview?.setVariant(variant);
       this.notify();
     });
     this.root.querySelectorAll<HTMLInputElement>('[data-variant-slider]').forEach((input) => {
-      const field = input.dataset.variantSlider as 'roughness' | 'metallic';
+      const field = input.dataset.variantSlider as 'roughness' | 'metallic' | 'opacity';
       input.addEventListener('input', () => {
         library.updateVariant(variant.id, { [field]: Number(input.value) });
         const label = input.parentElement?.querySelector('.fabric-slider-value');
         if (label) label.textContent = Number(input.value).toFixed(2);
+        this.preview?.setVariant(variant);
         this.notify();
       });
+    });
+
+    const hdri = this.root.querySelector<HTMLSelectElement>('[data-preview-hdri]');
+    hdri?.addEventListener('change', () => {
+      void this.preview?.setHdri(hdri.value || null).catch(() => {
+        const status = this.root.querySelector<HTMLElement>('[data-preview-empty]');
+        if (status) {
+          status.textContent = 'Could not load that HDRI';
+          status.hidden = false;
+        }
+      });
+    });
+    this.root.querySelector('[data-preview-save]')?.addEventListener('click', () => {
+      this.preview?.saveMesh();
     });
 
     this.root.querySelector('[data-variant-act="texture"]')?.addEventListener('click', () => {

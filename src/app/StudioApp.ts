@@ -116,7 +116,8 @@ import {
 } from './AvatarModal';
 import { AvatarPreview } from '../avatar/AvatarPreview';
 import { FabricsModal } from './FabricsModal';
-import { loadFabricLibrary, type FabricLibrary } from '../fabrics/library';
+import { loadFabricLibrary, type FabricLibrary, type FabricVariant } from '../fabrics/library';
+import { FabricPreview, type FabricPreviewHandle } from '../fabrics/FabricPreview';
 import { buildMeasurementRulers } from '../avatar/rulerOverlay';
 import { cachedMeasurementLibrary, loadMeasurementLibrary } from '../persistence/measurementLibrary';
 import {
@@ -1930,9 +1931,53 @@ export class StudioApp {
         this.refreshFabricsEverywhere(physics);
         this.setStatus(`Fabrics · ${library.types.length} types, ${library.variants.length} variants`);
       },
+      attachPreview: (canvas, variant, setStatus) =>
+        this.previewFabricFor(canvas, variant, setStatus),
     });
     this.fabricsModal = modal;
     modal.open(this.fabrics);
+  }
+
+  /** WebGPU and the shared HDRI, starting them on first use if necessary. */
+  private async ensureGpuEnvironment(): Promise<{
+    device: GPUDevice;
+    environment: Environment;
+  } | null> {
+    try {
+      if (!this.device) this.device = (await createSharedGpu()).device;
+      if (!this.environment) {
+        this.environment = new Environment(
+          this.device,
+          navigator.gpu.getPreferredCanvasFormat()
+        );
+      }
+      return { device: this.device, environment: this.environment };
+    } catch (err) {
+      this.setStatus(`WebGPU unavailable: ${err}`);
+      return null;
+    }
+  }
+
+  /** Attach the live material preview in the fabric library. */
+  private async previewFabricFor(
+    canvas: HTMLCanvasElement,
+    variant: FabricVariant,
+    setStatus: (text: string) => void
+  ): Promise<FabricPreviewHandle | null> {
+    setStatus('Starting WebGPU…');
+    const gpu = await this.ensureGpuEnvironment();
+    if (!gpu) {
+      setStatus('3D preview unavailable');
+      return null;
+    }
+    try {
+      const preview = await FabricPreview.create(canvas, gpu.device, gpu.environment, variant);
+      setStatus('');
+      return preview;
+    } catch (err) {
+      setStatus(`3D preview unavailable: ${err instanceof Error ? err.message : String(err)}`);
+      return null;
+    }
   }
 
   /**
