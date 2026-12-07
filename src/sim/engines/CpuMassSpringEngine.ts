@@ -150,6 +150,10 @@ export class CpuMassSpringEngine implements ClothSimulator {
     return this.cloth.hasTranslucentPieces();
   }
 
+  setPieceOpacities(opacities: ReadonlyMap<string, number>): void {
+    this.cloth.setPieceOpacities(opacities);
+  }
+
   captureGhostState(): Record<string, number[]> {
     return this.cloth.captureGhostState();
   }

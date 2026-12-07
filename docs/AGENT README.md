@@ -148,9 +148,14 @@ If you see “WebGPU is not supported,” update the browser and confirm WebGPU 
   ships with Silk, Linen and Wool, each with two variants, and persists in `localStorage` beside the
   scene materials.
 - A variant can be made **sheer** with the toggle in its editor and an opacity slider (0.05–1.00);
-  the value is per piece, applied to the cloth's per-vertex alpha on both CPU and GPU drapes, and
-  drawn in the renderer's blended pass. Ghosted (25 %) and frozen (75 %) pieces still take their own
-  opacity, so a sheer fabric does not hide the pose tools.
+  the value is per piece, applied to the cloth's per-vertex alpha on both CPU and GPU drapes.
+  Ghosted (25 %) and frozen (75 %) pieces still take their own opacity, so a sheer fabric does not
+  hide the pose tools.
+- Translucent cloth uses weighted-blended **order-independent transparency**: the dimmed fragments
+  accumulate into a half-float colour/coverage target and a revealage target, depth-tested against
+  the opaque scene, then composite in one full-screen pass. Overlapping pieces and folds therefore
+  blend in depth order regardless of draw order, instead of whichever triangle or piece was recorded
+  last painting over the others (which showed as the small triangle-shaped patches in sheer cloth).
 - The fabric editor's right-hand **Preview** column renders a generated 41×41 rectangle draped over a
   sphere, lit by the same shared HDRI as the viewports. The collision sphere itself is not drawn, so
   the cloth's folds and silhouette stay readable. Left-drag orbits and the wheel zooms the preview;

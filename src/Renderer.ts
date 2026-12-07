@@ -9,6 +9,8 @@ import floorVertexShaderCode from './shaders/floor.vert.wgsl?raw';
 import floorFragmentShaderCode from './shaders/floor.frag.wgsl?raw';
 import gridVertexShaderCode from './shaders/grid.vert.wgsl?raw';
 import gridFragmentShaderCode from './shaders/grid.frag.wgsl?raw';
+import oitCompositeVertexShaderCode from './shaders/oitComposite.vert.wgsl?raw';
+import oitCompositeFragmentShaderCode from './shaders/oitComposite.frag.wgsl?raw';
 import { inchesToOrbitWorld } from './sim/cameraDefaults';
 import pbrVertexShaderCode from './shaders/pbr.vert.wgsl?raw';
 import pbrFragmentShaderCode from './shaders/pbr.frag.wgsl?raw';
@@ -66,6 +68,31 @@ function blendedClothTarget(format: GPUTextureFormat): GPUColorTargetState {
     };
 }
 
+/** OIT accumulates colour × coverage additively and coverage alongside it. */
+const OIT_ACCUM_FORMAT: GPUTextureFormat = 'rgba16float';
+const OIT_REVEAL_FORMAT: GPUTextureFormat = 'r16float';
+
+function oitAccumTarget(): GPUColorTargetState {
+    return {
+        format: OIT_ACCUM_FORMAT,
+        blend: {
+            color: { srcFactor: 'one', dstFactor: 'one', operation: 'add' },
+            alpha: { srcFactor: 'one', dstFactor: 'one', operation: 'add' },
+        },
+    };
+}
+
+/** Revealage starts at 1 and is multiplied by 1 - alpha for every fragment. */
+function oitRevealTarget(): GPUColorTargetState {
+    return {
+        format: OIT_REVEAL_FORMAT,
+        blend: {
+            color: { srcFactor: 'zero', dstFactor: 'one-minus-src', operation: 'add' },
+            alpha: { srcFactor: 'zero', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+        },
+    };
+}
+
 /**
  * Flat alpha-blended quad overlay (the quadrant snap grid). Vertices are
  * triangle-list xyz triples in world space.
@@ -88,8 +115,9 @@ export class Renderer {
     private clothPipeline: GPURenderPipeline | null = null;
     /**
      * The same cloth pass with per-vertex opacity: the opaque variant drops
-     * dimmed fragments, the blended variant keeps only them and leaves depth
-     * alone so the fabric behind a ghost still shows through.
+     * dimmed fragments, while the OIT variant draws them into the accumulation
+     * targets (the simple blended pipeline is the fallback if those targets are
+     * unavailable).
      */
     private clothAlphaPipeline: GPURenderPipeline | null = null;
     private clothAlphaBlendPipeline: GPURenderPipeline | null = null;
@@ -136,6 +164,17 @@ export class Renderer {
     private pbrClothPipeline: GPURenderPipeline | null = null;
     private pbrClothAlphaPipeline: GPURenderPipeline | null = null;
     private pbrClothAlphaBlendPipeline: GPURenderPipeline | null = null;
+    /** Order-independent transparency targets for translucent cloth. */
+    private clothOitPipeline: GPURenderPipeline | null = null;
+    private pbrClothOitPipeline: GPURenderPipeline | null = null;
+    private oitCompositePipeline: GPURenderPipeline | null = null;
+    private oitAccumTexture: GPUTexture | null = null;
+    private oitRevealTexture: GPUTexture | null = null;
+    private oitAccumView: GPUTextureView | null = null;
+    private oitRevealView: GPUTextureView | null = null;
+    private oitCompositeBindGroup: GPUBindGroup | null = null;
+    private oitWidth = 0;
+    private oitHeight = 0;
     /** HDRI background + light probe, shared by every viewport. */
     private environment: Environment | null = null;
     private environmentUnsubscribe: (() => void) | null = null;
@@ -415,6 +454,29 @@ export class Renderer {
             },
         });
 
+        this.clothOitPipeline = this.device.createRenderPipeline({
+            layout: 'auto',
+            vertex: {
+                module: this.vertexShader,
+                entryPoint: 'mainColorAlpha',
+                buffers: clothAlphaBuffers,
+            },
+            fragment: {
+                module: this.fragmentShader,
+                entryPoint: 'mainColorAlphaOit',
+                targets: [oitAccumTarget(), oitRevealTarget()],
+            },
+            primitive: {
+                topology: 'triangle-list',
+                cullMode: 'none',
+            },
+            depthStencil: {
+                depthWriteEnabled: false,
+                depthCompare: 'less-equal',
+                format: 'depth24plus',
+            },
+        });
+
         const floorVertexShader = this.device.createShaderModule({ code: floorVertexShaderCode });
         const floorFragmentShader = this.device.createShaderModule({ code: floorFragmentShaderCode });
         this.floorPipeline = this.device.createRenderPipeline({
@@ -601,6 +663,43 @@ export class Renderer {
             },
         });
 
+        this.pbrClothOitPipeline = this.device.createRenderPipeline({
+            layout: 'auto',
+            vertex: {
+                module: pbrVertexShader,
+                entryPoint: 'mainColorAlpha',
+                buffers: pbrClothAlphaBuffers,
+            },
+            fragment: {
+                module: pbrFragmentShader,
+                entryPoint: 'mainColorAlphaOit',
+                targets: [oitAccumTarget(), oitRevealTarget()],
+            },
+            primitive: { topology: 'triangle-list', cullMode: 'none' },
+            depthStencil: {
+                depthWriteEnabled: false,
+                depthCompare: 'less-equal',
+                format: 'depth24plus',
+            },
+        });
+
+        const oitCompositeVertexShader = this.device.createShaderModule({
+            code: oitCompositeVertexShaderCode,
+        });
+        const oitCompositeFragmentShader = this.device.createShaderModule({
+            code: oitCompositeFragmentShaderCode,
+        });
+        this.oitCompositePipeline = this.device.createRenderPipeline({
+            layout: 'auto',
+            vertex: { module: oitCompositeVertexShader, entryPoint: 'main' },
+            fragment: {
+                module: oitCompositeFragmentShader,
+                entryPoint: 'main',
+                targets: [blendedClothTarget(this.format)],
+            },
+            primitive: { topology: 'triangle-list' },
+        });
+
         this.backgroundUniformBuffer = this.device.createBuffer({
             // inverseViewProj (64) + eye (12) + exposure (4) + tonemap mode (4),
             // padded to the 16-byte uniform rule.
@@ -771,6 +870,60 @@ export class Renderer {
             usage: GPUTextureUsage.RENDER_ATTACHMENT,
         });
         this.depthTextureView = this.depthTexture.createView();
+        this.destroyOitTargets();
+    }
+
+    private destroyOitTargets(): void {
+        this.oitAccumTexture?.destroy();
+        this.oitRevealTexture?.destroy();
+        this.oitAccumTexture = null;
+        this.oitRevealTexture = null;
+        this.oitAccumView = null;
+        this.oitRevealView = null;
+        this.oitCompositeBindGroup = null;
+        this.oitWidth = 0;
+        this.oitHeight = 0;
+    }
+
+    /**
+     * The translucent pass accumulates into its own targets, then composites
+     * once over the finished frame. Both are sampled with textureLoad, so a
+     * sampler is not needed.
+     */
+    private ensureOitTargets(width: number, height: number): boolean {
+        if (!this.oitCompositePipeline || width <= 0 || height <= 0) return false;
+        if (
+            this.oitAccumView &&
+            this.oitRevealView &&
+            this.oitWidth === width &&
+            this.oitHeight === height
+        ) {
+            return true;
+        }
+        this.destroyOitTargets();
+        const usage = GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT;
+        this.oitAccumTexture = this.device.createTexture({
+            size: [width, height],
+            format: OIT_ACCUM_FORMAT,
+            usage,
+        });
+        this.oitRevealTexture = this.device.createTexture({
+            size: [width, height],
+            format: OIT_REVEAL_FORMAT,
+            usage,
+        });
+        this.oitAccumView = this.oitAccumTexture.createView();
+        this.oitRevealView = this.oitRevealTexture.createView();
+        this.oitCompositeBindGroup = this.device.createBindGroup({
+            layout: this.oitCompositePipeline.getBindGroupLayout(0),
+            entries: [
+                { binding: 0, resource: this.oitAccumView },
+                { binding: 1, resource: this.oitRevealView },
+            ],
+        });
+        this.oitWidth = width;
+        this.oitHeight = height;
+        return true;
     }
 
     setLight1Color(r: number, g: number, b: number): void {
@@ -1495,8 +1648,8 @@ export class Renderer {
             typeof (cloth as ClothSimulator).isStrainMapEnabled === 'function' &&
             !!(cloth as ClothSimulator).isStrainMapEnabled?.();
         lightingData[23] = useVertexColor ? 1.0 : 0.0;
-        // A frozen or ghosted piece dims its own vertices. The dimmed fragments
-        // are drawn by a second, blended pass over the same vertices, so the
+        // A frozen, ghosted or sheer piece dims its own vertices. The dimmed
+        // fragments are drawn into the OIT targets in a second pass, so the
         // cloth is drawn twice and each pass keeps only its half of the pieces.
         const alphaCloth = 'hasTranslucentPieces' in cloth ? (cloth as ClothSimulator) : null;
         const alphaBuffer =
@@ -1580,6 +1733,17 @@ export class Renderer {
             clothBlendPipeline && clothEnvBindGroup
                 ? this.pbrEnvBindGroup(clothBlendPipeline)
                 : null;
+        const oitPipeline = alphaBuffer
+            ? clothEnvBindGroup
+                ? this.pbrClothOitPipeline
+                : this.clothOitPipeline
+            : null;
+        const useOit =
+            !!alphaBuffer &&
+            !!oitPipeline &&
+            this.ensureOitTargets(this.canvas.width, this.canvas.height);
+        const oitEnvBindGroup =
+            useOit && clothEnvBindGroup ? this.pbrEnvBindGroup(oitPipeline!) : null;
         
         const pass = encoder.beginRenderPass({
             colorAttachments: [
@@ -1623,11 +1787,12 @@ export class Renderer {
         // the whole point of the mode.
         const drawFill = !hideCloth && this.shading !== 'wireframe';
         /**
-         * The dimmed half of the cloth draws last, over everything else: it does
-         * not write depth, so anything drawn after it would cover it up. Filled
-         * in below, once the cloth bind groups exist.
+         * The dimmed half draws after the opaque scene. Prefer OIT so piece and
+         * triangle order cannot paint a farther layer over a nearer one; keep
+         * the direct blend as a fallback when the OIT targets are unavailable.
          */
         let drawTranslucentCloth: (() => void) | null = null;
+        let drawOitCloth: (() => void) | null = null;
         if (drawFill) {
             const usesVertexColor =
                 clothPipeline === this.clothPipeline ||
@@ -1639,27 +1804,30 @@ export class Renderer {
             const clothAlbedoBindGroup = usesVertexColor
                 ? this.albedoBindGroup(clothPipeline)
                 : null;
-            const bindClothBuffers = (bindGroup: GPUBindGroup) => {
-                pass.setBindGroup(0, bindGroup);
-                pass.setVertexBuffer(0, positionBuffer);
-                pass.setVertexBuffer(1, normalBuffer);
-                if (colorBuffer && usesVertexColor) pass.setVertexBuffer(2, colorBuffer);
-                if (alphaBuffer) pass.setVertexBuffer(3, alphaBuffer);
-                if (uvBuffer && usesVertexColor) pass.setVertexBuffer(uvSlot, uvBuffer);
-                pass.setIndexBuffer(indexBuffer, cloth.getIndexFormat());
+            const bindClothBuffers = (
+                target: GPURenderPassEncoder,
+                bindGroup: GPUBindGroup
+            ) => {
+                target.setBindGroup(0, bindGroup);
+                target.setVertexBuffer(0, positionBuffer);
+                target.setVertexBuffer(1, normalBuffer);
+                if (colorBuffer && usesVertexColor) target.setVertexBuffer(2, colorBuffer);
+                if (alphaBuffer) target.setVertexBuffer(3, alphaBuffer);
+                if (uvBuffer && usesVertexColor) target.setVertexBuffer(uvSlot, uvBuffer);
+                target.setIndexBuffer(indexBuffer, cloth.getIndexFormat());
             };
             if (clothEnvBindGroup) pass.setBindGroup(1, clothEnvBindGroup);
-            pass.setPipeline(clothPipeline);
             const drawRanges = (
-                pipeline: GPURenderPipeline,
-                translucent: boolean
+                target: GPURenderPassEncoder,
+                pipeline: GPURenderPipeline
             ): void => {
+                target.setPipeline(pipeline);
                 if (clothRuns.length === 0) {
                     const group = this.clothBindGroupAt(pipeline, 0);
                     const albedo = this.albedoBindGroup(pipeline);
-                    if (albedo) pass.setBindGroup(2, albedo);
-                    bindClothBuffers(group);
-                    pass.drawIndexed(cloth.getIndexCount());
+                    if (albedo) target.setBindGroup(2, albedo);
+                    bindClothBuffers(target, group);
+                    target.drawIndexed(cloth.getIndexCount());
                     return;
                 }
                 clothRuns.forEach((run, index) => {
@@ -1668,22 +1836,58 @@ export class Renderer {
                     const albedo =
                         (variantId && this.fabricAlbedoBindGroup(pipeline, variantId)) ||
                         this.albedoBindGroup(pipeline);
-                    if (albedo) pass.setBindGroup(2, albedo);
-                    bindClothBuffers(group);
-                    pass.drawIndexed(run.count, 1, run.first);
+                    if (albedo) target.setBindGroup(2, albedo);
+                    bindClothBuffers(target, group);
+                    target.drawIndexed(run.count, 1, run.first);
                 });
-                void translucent;
             };
-            drawRanges(clothPipeline, false);
+            drawRanges(pass, clothPipeline);
 
-            if (clothBlendPipeline && clothBlendBindGroup) {
+            if (useOit && oitPipeline && this.oitCompositePipeline && this.oitCompositeBindGroup) {
+                const oit = oitPipeline;
+                drawOitCloth = () => {
+                    const oitPass = encoder.beginRenderPass({
+                        colorAttachments: [
+                            {
+                                view: this.oitAccumView!,
+                                clearValue: { r: 0, g: 0, b: 0, a: 0 },
+                                loadOp: 'clear',
+                                storeOp: 'store',
+                            },
+                            {
+                                view: this.oitRevealView!,
+                                clearValue: { r: 1, g: 0, b: 0, a: 1 },
+                                loadOp: 'clear',
+                                storeOp: 'store',
+                            },
+                        ],
+                        depthStencilAttachment: {
+                            view: this.depthTextureView,
+                            depthLoadOp: 'load',
+                            depthStoreOp: 'discard',
+                        },
+                    });
+                    if (oitEnvBindGroup) oitPass.setBindGroup(1, oitEnvBindGroup);
+                    drawRanges(oitPass, oit);
+                    oitPass.end();
+
+                    const compositePass = encoder.beginRenderPass({
+                        colorAttachments: [
+                            { view: textureView, loadOp: 'load', storeOp: 'store' },
+                        ],
+                    });
+                    compositePass.setPipeline(this.oitCompositePipeline!);
+                    compositePass.setBindGroup(0, this.oitCompositeBindGroup!);
+                    compositePass.draw(3);
+                    compositePass.end();
+                };
+            } else if (clothBlendPipeline && clothBlendBindGroup) {
                 const blendPipeline = clothBlendPipeline;
                 // Second pass over the same vertices: the opaque half discards
                 // here, the dimmed half blends over the finished scene.
                 drawTranslucentCloth = () => {
                     if (blendEnvBindGroup) pass.setBindGroup(1, blendEnvBindGroup);
-                    pass.setPipeline(blendPipeline);
-                    drawRanges(blendPipeline, true);
+                    drawRanges(pass, blendPipeline);
                 };
             }
         }
@@ -1930,9 +2134,13 @@ export class Renderer {
           );
         }
 
-        drawTranslucentCloth?.();
-
-        pass.end();
+        if (drawOitCloth) {
+            pass.end();
+            drawOitCloth();
+        } else {
+            drawTranslucentCloth?.();
+            pass.end();
+        }
         this.device.queue.submit([encoder.finish()]);
     }
 

@@ -178,6 +178,7 @@ fn mainColored(input: FragmentInputColor) -> @location(0) vec4<f32> {
 }
 
 struct FragmentInputColorAlpha {
+    @builtin(position) fragPosition: vec4<f32>,
     @location(0) fragNormal: vec3<f32>,
     @location(1) fragWorldPos: vec3<f32>,
     @location(2) fragColor: vec3<f32>,
@@ -214,4 +215,23 @@ fn mainColorAlpha(input: FragmentInputColorAlpha) -> @location(0) vec4<f32> {
 @fragment
 fn mainColorAlphaBlend(input: FragmentInputColorAlpha) -> @location(0) vec4<f32> {
     return clothAlphaFragment(input, true);
+}
+
+struct OitOutput {
+    @location(0) accum: vec4<f32>,
+    @location(1) reveal: f32,
+}
+
+/**
+ * Weighted-blended order-independent transparency. A nearer fragment gets
+ * more weight, and the composite pass divides the accumulated coverage back
+ * out, so overlapping pieces composite correctly regardless of draw order.
+ */
+@fragment
+fn mainColorAlphaOit(input: FragmentInputColorAlpha) -> OitOutput {
+    let shaded = clothAlphaFragment(input, true);
+    let depth = clamp(input.fragPosition.z, 0.0, 1.0);
+    let weight = clamp(pow(1.0 - depth, 3.0) * 1e7, 1e-2, 1e2);
+    let coverage = shaded.a * weight;
+    return OitOutput(vec4<f32>(shaded.rgb * coverage, coverage), shaded.a);
 }
