@@ -4,6 +4,8 @@ import type {
   BlockInstance,
   BlockVariableBinding,
   BlockVariableDecl,
+  ClothAsset,
+  ClothFragment,
   DisplayPlacement,
   FabricAssignmentMode,
   FabricRegion,
@@ -26,9 +28,20 @@ import { fabricColorHex } from '../fabrics/library';
 import { renderFabricMenu, renderFabricRibbon } from '../fabrics/palette';
 import { formatLength, cmToDisplay, displayToCm } from '../project/types';
 import {
+  clothColorHex,
+  clothFabricLabel,
+  clothFragmentPolygon,
+  clothSize,
+  normalizeClothFragments,
+  resolveClothMaterial,
+} from '../cloth/cloth';
+import { clothPreviewSvg } from '../cloth/preview';
+import {
   FABRIC_REGION_MIN_OVERLAP,
   applyFabricRegions,
+  clothFragmentOverlap,
   commonFabricId,
+  fabricAssignmentForPiece,
   fabricModeOf,
   fabricRegionOverlap,
   normalizeFabricRegions,
@@ -317,6 +330,10 @@ export type PatternEditorCallbacks = {
   }) => void;
   /** The studio's fabric library, for the Fabric tool's ribbon. */
   getFabrics?: () => FabricLibrary | null;
+  /** The project's cloth assets, for cloth fragments in the Fabric tool. */
+  getCloths?: () => readonly ClothAsset[] | null;
+  /** Open the project's cloth manager from the Fabric tool. */
+  onManageCloths?: () => void;
   /** Give these pieces one fabric variant (null clears it). */
   onAssignFabric?: (pieceIds: string[], fabricId: string | null) => void;
   /**
@@ -647,6 +664,8 @@ const SILHOUETTE_FILL_OPACITY = 0.45;
 const MIN_VIEW_WIDTH = 8;
 const MAX_VIEW_WIDTH = 400;
 
+let _fragmentClipSeq = 0;
+
 /**
  * The viewBox width the zoom control reads as 100%.
  *
@@ -779,6 +798,25 @@ type DragKind =
   /** A fabric piece's corner being dragged out, in pattern centimetres. */
   | {
       type: 'fabricRegionScale';
+      id: string;
+      corner: 'nw' | 'ne' | 'se' | 'sw';
+      start: Vec2;
+      rect: { x: number; y: number; widthCm: number; heightCm: number };
+      moved: boolean;
+      painted: Set<string>;
+    }
+  /** A project cloth fragment being carried, in pattern centimetres. */
+  | {
+      type: 'clothFragmentMove';
+      id: string;
+      start: Vec2;
+      origin: Vec2;
+      moved: boolean;
+      painted: Set<string>;
+    }
+  /** A project cloth fragment's corner being dragged out. */
+  | {
+      type: 'clothFragmentScale';
       id: string;
       corner: 'nw' | 'ne' | 'se' | 'sw';
       start: Vec2;
@@ -1048,6 +1086,9 @@ function normalizePattern(
   if (pattern.fabricRegions) {
     pattern.fabricRegions = normalizeFabricRegions(pattern.fabricRegions);
   }
+  if (pattern.clothFragments) {
+    pattern.clothFragments = normalizeClothFragments(pattern.clothFragments);
+  }
   normalizeBlocks(pattern, getBlockDefinition, setFor);
 }
 
@@ -1083,10 +1124,14 @@ export class PatternEditor {
   private fabricBar!: HTMLElement;
   /** The fabric piece in hand in regions mode. */
   private selectedFabricRegionId: string | null = null;
+  /** The project cloth fragment in hand in regions mode. */
+  private selectedClothFragmentId: string | null = null;
   /** The last fabric chosen here, so a new fabric piece starts wearing it. */
   private lastFabricPick: string | null | undefined = undefined;
   /** Whether the full vertical fabric list is open under the More button. */
   private fabricMoreMenuOpen = false;
+  /** Whether the "Add cloth" project picker is open under the regions bar. */
+  private clothMenuOpen = false;
   private parallelCheck: HTMLInputElement;
   private cornerCheck: HTMLInputElement;
   private svg: SVGSVGElement;
@@ -1990,17 +2035,52 @@ export class PatternEditor {
     });
     this.fabricBar.addEventListener('click', (e) => {
       const target = e.target as HTMLElement;
-      // The quick row and the full list bind their own buttons; only the
-      // region's Delete action belongs to the bar itself.
+      // The quick row and the full list bind their own buttons; the bar itself
+      // owns deletes and the project cloth picker.
       if (target.closest('.fabric-ribbon') || target.closest('.pattern-fabric-more-menu')) {
         return;
       }
-      const deleteBtn = target.closest(
+      const deleteRegionBtn = target.closest(
         'button[data-fabric-region-delete]'
       ) as HTMLButtonElement | null;
-      if (deleteBtn) {
+      if (deleteRegionBtn) {
         e.preventDefault();
         this.deleteSelectedFabricRegion();
+        return;
+      }
+      const addClothBtn = target.closest(
+        'button[data-fabric-add-cloth]'
+      ) as HTMLButtonElement | null;
+      if (addClothBtn) {
+        e.preventDefault();
+        this.clothMenuOpen = !this.clothMenuOpen;
+        this.refreshFabricPalette();
+        return;
+      }
+      const clothBtn = target.closest(
+        'button[data-cloth-menu-cloth]'
+      ) as HTMLButtonElement | null;
+      if (clothBtn) {
+        e.preventDefault();
+        this.addClothFragment(clothBtn.dataset.clothMenuCloth ?? '');
+        return;
+      }
+      const manageBtn = target.closest(
+        'button[data-cloth-manage]'
+      ) as HTMLButtonElement | null;
+      if (manageBtn) {
+        e.preventDefault();
+        this.clothMenuOpen = false;
+        this.refreshFabricPalette();
+        this.cbs.onManageCloths?.();
+        return;
+      }
+      const deleteClothBtn = target.closest(
+        'button[data-cloth-fragment-delete]'
+      ) as HTMLButtonElement | null;
+      if (deleteClothBtn) {
+        e.preventDefault();
+        this.deleteSelectedClothFragment();
       }
     });
     this.sealOverlay(this.toolSettings);
@@ -2975,6 +3055,10 @@ export class PatternEditor {
     this.textEditingId = null;
     // So does an image in hand.
     this.selectedImageId = null;
+    // And the fabric region or project cloth fragment picked in regions mode.
+    this.selectedFabricRegionId = null;
+    this.selectedClothFragmentId = null;
+    this.clothMenuOpen = false;
     // And a group frame: the ids are the previous document's.
     this.selectedGroupId = null;
     this.groupEditingId = null;
@@ -3581,6 +3665,7 @@ export class PatternEditor {
     this.fabricBar.hidden = !visible;
     if (!visible) {
       this.fabricMoreMenuOpen = false;
+      this.clothMenuOpen = false;
       return;
     }
     const library = this.cbs.getFabrics?.() ?? null;
@@ -3725,28 +3810,106 @@ export class PatternEditor {
     });
   }
 
+  /** The project's cloth assets, as the Fabric tool reads them. */
+  private cloths(): readonly ClothAsset[] {
+    return this.cbs.getCloths?.() ?? [];
+  }
+
+  private clothById(id: string | null): ClothAsset | null {
+    if (!id) return null;
+    return this.cloths().find((cloth) => cloth.id === id) ?? null;
+  }
+
+  private findClothFragment(id: string | null): ClothFragment | null {
+    if (!id) return null;
+    return this.pattern.clothFragments?.find((fragment) => fragment.id === id) ?? null;
+  }
+
+  private clothMenuItemHtml(cloth: ClothAsset, library: FabricLibrary | null): string {
+    const size = clothSize(cloth);
+    const meta = `${formatLength(size.widthCm, this.unit, 1)} × ${formatLength(
+      size.heightCm,
+      this.unit,
+      1
+    )} · ${clothFabricLabel(cloth, library)}`;
+    return `<button type="button" class="pattern-cloth-menu-item" data-cloth-menu-cloth="${this.escapeHtml(
+      cloth.id
+    )}" role="menuitem">
+      <span class="pattern-cloth-menu-swatch">${clothPreviewSvg(cloth, library, {
+        showBounds: false,
+        className: 'pattern-cloth-menu-preview',
+        unit: this.unit,
+      })}</span>
+      <span class="pattern-cloth-menu-text">
+        <span class="pattern-cloth-menu-name">${this.escapeHtml(cloth.name)}</span>
+        <span class="pattern-cloth-menu-meta">${this.escapeHtml(meta)}</span>
+      </span>
+    </button>`;
+  }
+
   /** The fabric pieces drawn over the pattern, and the fabric for the one in hand. */
   private renderFabricRegionBar(library: FabricLibrary | null): void {
     const regions = this.pattern.fabricRegions ?? [];
+    const fragments = this.pattern.clothFragments ?? [];
+    const cloths = this.cloths();
     const selected = this.findFabricRegion(this.selectedFabricRegionId);
+    const selectedFragment = this.findClothFragment(this.selectedClothFragmentId);
+    const selectedCloth = selectedFragment
+      ? cloths.find((cloth) => cloth.id === selectedFragment.clothId) ?? null
+      : null;
     const index = selected ? regions.indexOf(selected) : -1;
+    const total = regions.length + fragments.length;
     const count = selected
       ? `Piece ${index + 1} of ${regions.length}`
-      : regions.length > 0
-        ? 'Select a fabric piece'
-        : 'Drag a rectangle on the pattern';
+      : selectedFragment
+        ? selectedCloth
+          ? `${selectedCloth.name} · ${formatLength(
+              selectedFragment.widthCm,
+              this.unit,
+              1
+            )} × ${formatLength(selectedFragment.heightCm, this.unit, 1)}`
+          : 'Missing cloth'
+        : total > 0
+          ? `${total} piece${total === 1 ? '' : 's'} · select one`
+          : 'Drag a rectangle or add cloth';
+    const picker = !selectedFragment;
     this.fabricBar.innerHTML = `
-      <span class="pattern-fabric-bar-title">Fabric piece</span>
+      <span class="pattern-fabric-bar-title">${selectedFragment ? 'Cloth fragment' : 'Fabric piece'}</span>
       <span class="pattern-fabric-bar-count">${this.escapeHtml(count)}</span>
-      <div class="pattern-fabric-bar-picker" data-fabric-picker></div>
+      ${picker ? '<div class="pattern-fabric-bar-picker" data-fabric-picker></div>' : ''}
       ${
         selected
           ? '<button type="button" class="pattern-fabric-bar-delete" data-fabric-region-delete title="Delete this fabric piece">Delete</button>'
-          : ''
+          : selectedFragment
+            ? '<button type="button" class="pattern-fabric-bar-delete" data-cloth-fragment-delete title="Delete this cloth fragment">Delete</button>'
+            : ''
       }
+      <div class="pattern-fabric-cloth-menu">
+        <button type="button" class="pattern-fabric-add-cloth" data-fabric-add-cloth
+          aria-haspopup="menu" aria-expanded="${this.clothMenuOpen ? 'true' : 'false'}"
+          title="Add a cloth from this project over the pattern">Add cloth…</button>
+        ${
+          this.clothMenuOpen
+            ? `<div class="pattern-cloth-menu" data-cloth-menu role="menu" aria-label="Cloth from project">
+                <span class="pattern-cloth-menu-title">Cloth from project</span>
+                ${
+                  cloths.length === 0
+                    ? '<p class="pattern-cloth-menu-empty">No cloth in this project yet.</p>'
+                    : cloths.map((cloth) => this.clothMenuItemHtml(cloth, library)).join('')
+                }
+                ${
+                  this.cbs.onManageCloths
+                    ? '<button type="button" class="pattern-cloth-menu-manage" data-cloth-manage role="menuitem">Manage cloth…</button>'
+                    : ''
+                }
+              </div>`
+            : ''
+        }
+      </div>
     `;
-    const picker = this.fabricBar.querySelector('[data-fabric-picker]') as HTMLElement;
-    this.renderFabricQuickPicker(picker, library, {
+    if (!picker) return;
+    const pickerEl = this.fabricBar.querySelector('[data-fabric-picker]') as HTMLElement;
+    this.renderFabricQuickPicker(pickerEl, library, {
       selectedFabric: selected ? selected.fabricId : undefined,
       disabled: !selected,
       menuPieces: selected
@@ -3783,26 +3946,60 @@ export class PatternEditor {
       .map((piece) => piece.id);
   }
 
+  /** Pieces a project cloth fragment covers enough to paint. */
+  private clothPiecesCoveredBy(fragment: ClothFragment, cloth: ClothAsset): string[] {
+    return this.pattern.pieces
+      .filter(
+        (piece) => clothFragmentOverlap(piece, fragment, cloth) >= FABRIC_REGION_MIN_OVERLAP
+      )
+      .map((piece) => piece.id);
+  }
+
   /**
-   * A rectangle that has been dragged off a piece takes its fabric with it.
-   * Only pieces the rectangle touched during this gesture are let go; pieces it
-   * never covered keep whatever assignment they had.
+   * Pieces a region or fragment has let go lose the assignment it gave them.
+   * Only pieces the gesture touched are considered; pieces still covered by
+   * another region or fragment keep whatever that one says.
    */
-  private releaseFabricPiecesNotCovered(painted: Set<string>): void {
-    const regions = this.pattern.fabricRegions ?? [];
+  private clearUncoveredPieces(painted: Iterable<string>): void {
+    const cloths = this.cloths();
     for (const pieceId of painted) {
       const piece = this.pattern.pieces.find((entry) => entry.id === pieceId);
       if (!piece) continue;
-      const stillCovered = regions.some(
-        (region) => fabricRegionOverlap(piece, region) >= FABRIC_REGION_MIN_OVERLAP
-      );
-      if (!stillCovered) delete piece.fabricId;
+      if (fabricAssignmentForPiece(piece, this.pattern, cloths)) continue;
+      delete piece.fabricId;
+      delete piece.clothId;
     }
   }
 
+  private releaseFabricPiecesNotCovered(painted: Set<string>): void {
+    this.clearUncoveredPieces(painted);
+  }
+
   private selectFabricRegion(id: string | null): void {
-    if (this.selectedFabricRegionId === id) return;
-    this.selectedFabricRegionId = id;
+    if (id) {
+      if (!this.selectedClothFragmentId && this.selectedFabricRegionId === id) return;
+      this.selectedFabricRegionId = id;
+      this.selectedClothFragmentId = null;
+    } else {
+      if (!this.selectedFabricRegionId && !this.selectedClothFragmentId) return;
+      this.selectedFabricRegionId = null;
+      this.selectedClothFragmentId = null;
+    }
+    this.clothMenuOpen = false;
+    this.refreshFabricPalette();
+  }
+
+  private selectClothFragment(id: string | null): void {
+    if (id) {
+      if (!this.selectedFabricRegionId && this.selectedClothFragmentId === id) return;
+      this.selectedClothFragmentId = id;
+      this.selectedFabricRegionId = null;
+    } else {
+      if (!this.selectedClothFragmentId && !this.selectedFabricRegionId) return;
+      this.selectedClothFragmentId = null;
+      this.selectedFabricRegionId = null;
+    }
+    this.clothMenuOpen = false;
     this.refreshFabricPalette();
   }
 
@@ -3811,13 +4008,21 @@ export class PatternEditor {
     if (mode !== 'single' && mode !== 'piece' && mode !== 'regions') return;
     if (this.fabricMode() === mode) return;
     this.fabricMoreMenuOpen = false;
+    this.clothMenuOpen = false;
     this.markBeforeChange();
     this.pattern.fabricMode = mode;
-    if (mode !== 'regions') this.selectedFabricRegionId = null;
-    // Rectangles already drawn are re-read on entry, so the pieces they cover
-    // agree with the colours shown over them.
-    if (mode === 'regions' && (this.pattern.fabricRegions?.length ?? 0) > 0) {
-      applyFabricRegions(this.pattern);
+    if (mode !== 'regions') {
+      this.selectedFabricRegionId = null;
+      this.selectedClothFragmentId = null;
+    }
+    // Regions and cloth fragments already drawn are re-read on entry, so the
+    // pieces they cover agree with the colours shown over them.
+    if (
+      mode === 'regions' &&
+      ((this.pattern.fabricRegions?.length ?? 0) > 0 ||
+        (this.pattern.clothFragments?.length ?? 0) > 0)
+    ) {
+      applyFabricRegions(this.pattern, this.cloths());
     }
     this.endHistoryGesture();
     this.syncToolSettings();
@@ -3849,7 +4054,7 @@ export class PatternEditor {
     this.markBeforeChange();
     region.fabricId = fabricId;
     this.lastFabricPick = fabricId;
-    applyFabricRegions(this.pattern);
+    applyFabricRegions(this.pattern, this.cloths());
     this.endHistoryGesture();
     this.cbs.onFabricChange?.();
     this.refreshFabricPalette();
@@ -3863,29 +4068,73 @@ export class PatternEditor {
     if (index < 0) return;
     const removed = regions[index]!;
     // Pieces the rectangle painted lose the fabric with it, unless another
-    // rectangle still covers them. Pieces outside it are left alone.
+    // region or fragment still covers them. Pieces outside it are left alone.
     const painted = this.pattern.pieces.filter(
       (piece) => fabricRegionOverlap(piece, removed) >= FABRIC_REGION_MIN_OVERLAP
     );
     this.markBeforeChange();
     regions.splice(index, 1);
     this.selectedFabricRegionId = null;
-    applyFabricRegions(this.pattern);
-    for (const piece of painted) {
-      const stillCovered = regions.some(
-        (region) => fabricRegionOverlap(piece, region) >= FABRIC_REGION_MIN_OVERLAP
-      );
-      if (!stillCovered) delete piece.fabricId;
-    }
+    applyFabricRegions(this.pattern, this.cloths());
+    this.clearUncoveredPieces(painted.map((piece) => piece.id));
     this.endHistoryGesture();
     this.cbs.onFabricChange?.();
     this.refreshFabricPalette();
     this.redraw();
   }
 
-  /** Move the rectangles' fabrics onto the pieces, after a piece was edited. */
+  /** Add a project cloth as a fragment centred on the visible pattern. */
+  private addClothFragment(clothId: string): void {
+    const cloth = this.clothById(clothId);
+    if (!cloth) return;
+    const view = this.effectiveViewBox();
+    const size = clothSize(cloth);
+    const layer = (this.pattern.clothFragments?.length ?? 0) % 6;
+    const offset = layer * Math.min(4, Math.max(1, view.w * 0.04));
+    const fragment: ClothFragment = {
+      id: uid('cloth-fragment'),
+      clothId: cloth.id,
+      x: view.x + view.w / 2 - size.widthCm / 2 + offset,
+      y: view.y + view.h / 2 - size.heightCm / 2 + offset,
+      widthCm: size.widthCm,
+      heightCm: size.heightCm,
+    };
+    this.markBeforeChange();
+    this.pattern.clothFragments = [...(this.pattern.clothFragments ?? []), fragment];
+    this.selectedFabricRegionId = null;
+    this.selectedClothFragmentId = fragment.id;
+    this.clothMenuOpen = false;
+    applyFabricRegions(this.pattern, this.cloths());
+    this.endHistoryGesture();
+    this.cbs.onFabricChange?.();
+    this.refreshFabricPalette();
+    this.redraw();
+  }
+
+  private deleteSelectedClothFragment(): void {
+    const fragments = this.pattern.clothFragments;
+    if (!fragments) return;
+    const index = fragments.findIndex(
+      (fragment) => fragment.id === this.selectedClothFragmentId
+    );
+    if (index < 0) return;
+    const removed = fragments[index]!;
+    const cloth = this.clothById(removed.clothId);
+    const painted = cloth ? this.clothPiecesCoveredBy(removed, cloth) : [];
+    this.markBeforeChange();
+    fragments.splice(index, 1);
+    this.selectedClothFragmentId = null;
+    applyFabricRegions(this.pattern, this.cloths());
+    this.clearUncoveredPieces(painted);
+    this.endHistoryGesture();
+    this.cbs.onFabricChange?.();
+    this.refreshFabricPalette();
+    this.redraw();
+  }
+
+  /** Move the regions' fabrics onto the pieces, after a piece was edited. */
   private commitFabricAssignments(): void {
-    applyFabricRegions(this.pattern);
+    applyFabricRegions(this.pattern, this.cloths());
     this.cbs.onFabricChange?.();
     this.refreshFabricPalette();
     this.redraw();
@@ -5994,6 +6243,7 @@ export class PatternEditor {
         .map((ring) => ring.map((pt) => cloneBezierPoint(pt, () => uid('pt')))),
       grainline: grainlineInside(piece, cutRing),
       fabricId: piece.fabricId,
+      clothId: piece.clothId,
     };
     if (cutOut.holes && cutOut.holes.length === 0) delete cutOut.holes;
 
@@ -10726,6 +10976,11 @@ export class PatternEditor {
   }
 
   private handleDeleteKey(): void {
+    // A project cloth fragment in hand is the nearest thing the key can be about.
+    if (this.selectedClothFragmentId) {
+      this.deleteSelectedClothFragment();
+      return;
+    }
     // A group frame in hand, with nothing else picked, means the group — and a
     // group is "these pieces together", so they go with it.
     if (
@@ -10983,6 +11238,10 @@ export class PatternEditor {
       this.fabricMoreMenuOpen = false;
       this.refreshFabricPalette();
     }
+    if (this.clothMenuOpen) {
+      this.clothMenuOpen = false;
+      this.refreshFabricPalette();
+    }
 
     // Alt over a scale handle means "scale about the selection centre", so the
     // handle takes precedence over the Alt-pan gesture there. Alt on a point is
@@ -11218,6 +11477,54 @@ export class PatternEditor {
     // fabric pieces are the thing in hand, so presses belong to them instead.
     if (this.tool === 'fabric') {
       if (this.fabricMode() === 'regions') {
+        const clothEl = (e.target as Element | null)?.closest?.(
+          '[data-cloth-fragment-id]'
+        ) as SVGElement | null;
+        const clothFragmentId = clothEl?.dataset.clothFragmentId ?? null;
+        if (clothFragmentId) {
+          this.selectClothFragment(clothFragmentId);
+          const fragment = this.findClothFragment(clothFragmentId);
+          if (!fragment) return;
+          const cloth = this.clothById(fragment.clothId);
+          const painted = new Set(
+            cloth ? this.clothPiecesCoveredBy(fragment, cloth) : []
+          );
+          const clothCorner = clothEl?.dataset.clothCorner ?? null;
+          if (
+            clothCorner === 'nw' ||
+            clothCorner === 'ne' ||
+            clothCorner === 'se' ||
+            clothCorner === 'sw'
+          ) {
+            this.drag = {
+              type: 'clothFragmentScale',
+              id: clothFragmentId,
+              corner: clothCorner,
+              start: p,
+              rect: {
+                x: fragment.x,
+                y: fragment.y,
+                widthCm: fragment.widthCm,
+                heightCm: fragment.heightCm,
+              },
+              moved: false,
+              painted,
+            };
+          } else {
+            this.drag = {
+              type: 'clothFragmentMove',
+              id: clothFragmentId,
+              start: p,
+              origin: { x: fragment.x, y: fragment.y },
+              moved: false,
+              painted,
+            };
+          }
+          this.svg.setPointerCapture(e.pointerId);
+          e.preventDefault();
+          this.redraw();
+          return;
+        }
         const regionEl = (e.target as Element | null)?.closest?.(
           '[data-fabric-region-id]'
         ) as SVGElement | null;
@@ -13227,14 +13534,20 @@ export class PatternEditor {
   private drawFabricRegions(): void {
     if (this.tool !== 'fabric' || this.fabricMode() !== 'regions') return;
     const regions = this.pattern.fabricRegions ?? [];
+    const fragments = this.pattern.clothFragments ?? [];
     const drawDrag = this.drag?.type === 'fabricRegionDraw' ? this.drag : null;
-    if (regions.length === 0 && !drawDrag) return;
+    if (regions.length === 0 && fragments.length === 0 && !drawDrag) return;
     const layer = svgEl('g');
     layer.setAttribute('class', 'pattern-fabric-regions');
     const library = this.cbs.getFabrics?.() ?? null;
     regions.forEach((region, index) =>
       this.appendFabricRegion(layer, region, index, library)
     );
+    const cloths = this.cloths();
+    fragments.forEach((fragment) => {
+      const cloth = cloths.find((entry) => entry.id === fragment.clothId);
+      if (cloth) this.appendClothFragment(layer, fragment, cloth, library);
+    });
     if (drawDrag) {
       const box = fabricRegionBox(drawDrag.start, drawDrag.current);
       if (box) {
@@ -13249,6 +13562,109 @@ export class PatternEditor {
       }
     }
     this.svg.appendChild(layer);
+  }
+
+  private appendClothFragment(
+    layer: SVGGElement,
+    fragment: ClothFragment,
+    cloth: ClothAsset,
+    library: FabricLibrary | null
+  ): void {
+    const selected = fragment.id === this.selectedClothFragmentId;
+    const polygon = clothFragmentPolygon(fragment, cloth);
+    if (polygon.length < 3) return;
+    const points = polygon.map((point) => `${point.x},${point.y}`).join(' ');
+    const material = resolveClothMaterial(cloth, library);
+    const color = clothColorHex(cloth, library);
+    const shape = svgEl('polygon');
+    shape.setAttribute('points', points);
+    shape.setAttribute('class', `pattern-cloth-fragment${selected ? ' is-selected' : ''}`);
+    shape.setAttribute('fill', color);
+    shape.setAttribute('fill-opacity', selected ? '0.3' : '0.16');
+    shape.setAttribute('stroke', color);
+    shape.setAttribute('stroke-width', String(this.px(selected ? 2 : 1.3)));
+    if (!selected) shape.setAttribute('stroke-dasharray', `${this.px(7)} ${this.px(5)}`);
+    shape.dataset.clothFragmentId = fragment.id;
+    layer.appendChild(shape);
+
+    if (material.albedoImage) {
+      const clipId = `pattern-cloth-clip-${(_fragmentClipSeq += 1)}`;
+      const defs = svgEl('defs');
+      const clip = svgEl('clipPath');
+      clip.setAttribute('id', clipId);
+      const clipShape = svgEl('polygon');
+      clipShape.setAttribute('points', points);
+      clip.appendChild(clipShape);
+      defs.appendChild(clip);
+      layer.appendChild(defs);
+
+      const image = svgEl('image');
+      image.setAttribute('href', material.albedoImage);
+      image.setAttribute('x', String(fragment.x));
+      image.setAttribute('y', String(fragment.y));
+      image.setAttribute('width', String(fragment.widthCm));
+      image.setAttribute('height', String(fragment.heightCm));
+      image.setAttribute('preserveAspectRatio', 'none');
+      image.setAttribute('clip-path', `url(#${clipId})`);
+      image.setAttribute('class', 'pattern-cloth-fragment-image');
+      image.setAttribute('opacity', selected ? '0.82' : '0.58');
+      image.setAttribute('pointer-events', 'none');
+      layer.appendChild(image);
+
+      const outline = svgEl('polygon');
+      outline.setAttribute('points', points);
+      outline.setAttribute('class', 'pattern-cloth-fragment-outline');
+      outline.setAttribute('fill', 'none');
+      outline.setAttribute('stroke', color);
+      outline.setAttribute('stroke-width', String(this.px(selected ? 2 : 1.3)));
+      if (!selected) outline.setAttribute('stroke-dasharray', `${this.px(7)} ${this.px(5)}`);
+      outline.setAttribute('pointer-events', 'none');
+      layer.appendChild(outline);
+    }
+
+    const label = svgEl('text');
+    label.setAttribute('x', String(fragment.x + this.px(5)));
+    label.setAttribute('y', String(fragment.y + this.px(13)));
+    label.setAttribute('class', 'pattern-cloth-fragment-label');
+    label.setAttribute('font-size', String(this.px(10.5)));
+    label.setAttribute('stroke-width', String(this.px(3)));
+    label.dataset.clothFragmentId = fragment.id;
+    const text = `${cloth.name} · ${clothFabricLabel(cloth, library)}`;
+    label.textContent = text.length > 42 ? `${text.slice(0, 41)}…` : text;
+    layer.appendChild(label);
+
+    if (!selected) return;
+    const box = svgEl('rect');
+    box.setAttribute('x', String(fragment.x));
+    box.setAttribute('y', String(fragment.y));
+    box.setAttribute('width', String(fragment.widthCm));
+    box.setAttribute('height', String(fragment.heightCm));
+    box.setAttribute('class', 'pattern-cloth-fragment-bounds');
+    box.setAttribute('fill', 'none');
+    box.setAttribute('stroke', color);
+    box.setAttribute('stroke-width', String(this.px(1)));
+    box.setAttribute('stroke-dasharray', `${this.px(4)} ${this.px(3)}`);
+    box.setAttribute('pointer-events', 'none');
+    layer.appendChild(box);
+
+    const size = this.px(8);
+    const corners: Array<{ corner: 'nw' | 'ne' | 'se' | 'sw'; x: number; y: number }> = [
+      { corner: 'nw', x: fragment.x, y: fragment.y },
+      { corner: 'ne', x: fragment.x + fragment.widthCm, y: fragment.y },
+      { corner: 'sw', x: fragment.x, y: fragment.y + fragment.heightCm },
+      { corner: 'se', x: fragment.x + fragment.widthCm, y: fragment.y + fragment.heightCm },
+    ];
+    for (const handle of corners) {
+      const grip = svgEl('rect');
+      grip.setAttribute('x', String(handle.x - size / 2));
+      grip.setAttribute('y', String(handle.y - size / 2));
+      grip.setAttribute('width', String(size));
+      grip.setAttribute('height', String(size));
+      grip.setAttribute('class', `pattern-fabric-region-handle is-${handle.corner}`);
+      grip.dataset.clothFragmentId = fragment.id;
+      grip.dataset.clothCorner = handle.corner;
+      layer.appendChild(grip);
+    }
   }
 
   private appendFabricRegion(
@@ -13993,7 +14409,7 @@ export class PatternEditor {
       }
       region.x = d.origin.x + (p.x - d.start.x);
       region.y = d.origin.y + (p.y - d.start.y);
-      applyFabricRegions(this.pattern);
+      applyFabricRegions(this.pattern, this.cloths());
       this.releaseFabricPiecesNotCovered(d.painted);
       this.redraw();
       return;
@@ -14013,7 +14429,46 @@ export class PatternEditor {
       region.y = box.y;
       region.widthCm = box.widthCm;
       region.heightCm = box.heightCm;
-      applyFabricRegions(this.pattern);
+      applyFabricRegions(this.pattern, this.cloths());
+      this.releaseFabricPiecesNotCovered(d.painted);
+      this.redraw();
+      return;
+    }
+
+    if (this.drag.type === 'clothFragmentMove') {
+      const d = this.drag;
+      const fragment = this.findClothFragment(d.id);
+      if (!fragment) return;
+      const cloth = this.clothById(fragment.clothId);
+      if (cloth) for (const id of this.clothPiecesCoveredBy(fragment, cloth)) d.painted.add(id);
+      if (!d.moved) {
+        d.moved = true;
+        this.markBeforeChange();
+      }
+      fragment.x = d.origin.x + (p.x - d.start.x);
+      fragment.y = d.origin.y + (p.y - d.start.y);
+      applyFabricRegions(this.pattern, this.cloths());
+      this.releaseFabricPiecesNotCovered(d.painted);
+      this.redraw();
+      return;
+    }
+
+    if (this.drag.type === 'clothFragmentScale') {
+      const d = this.drag;
+      const fragment = this.findClothFragment(d.id);
+      if (!fragment) return;
+      const cloth = this.clothById(fragment.clothId);
+      if (cloth) for (const id of this.clothPiecesCoveredBy(fragment, cloth)) d.painted.add(id);
+      if (!d.moved) {
+        d.moved = true;
+        this.markBeforeChange();
+      }
+      const box = resizeFabricRegionRect(d.rect, p, d.corner);
+      fragment.x = box.x;
+      fragment.y = box.y;
+      fragment.widthCm = box.widthCm;
+      fragment.heightCm = box.heightCm;
+      applyFabricRegions(this.pattern, this.cloths());
       this.releaseFabricPiecesNotCovered(d.painted);
       this.redraw();
       return;
@@ -14362,7 +14817,10 @@ export class PatternEditor {
 
   private onPointerUp(e: PointerEvent): void {
     const edited = this.historyArmed;
-    const regionDrag = this.drag?.type.startsWith('fabricRegion') ?? false;
+    const regionDrag =
+      (this.drag?.type.startsWith('fabricRegion') ||
+        this.drag?.type.startsWith('clothFragment')) ??
+      false;
     try {
       this.finishGesture(e);
     } finally {
@@ -14451,8 +14909,9 @@ export class PatternEditor {
         fabricId: this.fabricForNewRegion(box),
       };
       this.pattern.fabricRegions = [...(this.pattern.fabricRegions ?? []), region];
+      this.selectedClothFragmentId = null;
       this.selectedFabricRegionId = region.id;
-      applyFabricRegions(this.pattern);
+      applyFabricRegions(this.pattern, this.cloths());
       this.endHistoryGesture();
       this.cbs.onFabricChange?.();
       this.refreshFabricPalette();
@@ -14463,7 +14922,18 @@ export class PatternEditor {
     if (finished.type === 'fabricRegionMove' || finished.type === 'fabricRegionScale') {
       this.endHistoryGesture();
       if (finished.moved) {
-        applyFabricRegions(this.pattern);
+        applyFabricRegions(this.pattern, this.cloths());
+        this.cbs.onFabricChange?.();
+        this.refreshFabricPalette();
+      }
+      this.redraw();
+      return;
+    }
+
+    if (finished.type === 'clothFragmentMove' || finished.type === 'clothFragmentScale') {
+      this.endHistoryGesture();
+      if (finished.moved) {
+        applyFabricRegions(this.pattern, this.cloths());
         this.cbs.onFabricChange?.();
         this.refreshFabricPalette();
       }

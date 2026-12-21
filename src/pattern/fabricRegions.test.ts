@@ -1,7 +1,14 @@
 import { describe, expect, it } from 'vitest';
-import type { FabricRegion, PatternDocument, PatternPiece } from '../project/types';
+import type {
+  ClothAsset,
+  ClothFragment,
+  FabricRegion,
+  PatternDocument,
+  PatternPiece,
+} from '../project/types';
 import {
   applyFabricRegions,
+  clothFragmentOverlap,
   fabricForPiece,
   fabricModeOf,
   fabricRegionOverlap,
@@ -68,5 +75,117 @@ describe('fabric regions', () => {
     expect(garment.pieces[0]!.fabricId).toBe('silk');
     expect(garment.pieces[1]!.fabricId).toBe('wool-charcoal');
     expect(applyFabricRegions(garment)).toBe(0);
+  });
+});
+
+function clothAsset(id: string, fabricId: string | null, size = 10): ClothAsset {
+  return {
+    id,
+    name: id,
+    fabricId,
+    shape: {
+      points: [
+        { x: 0, y: 0 },
+        { x: size, y: 0 },
+        { x: size, y: size },
+        { x: 0, y: size },
+      ],
+      bounds: { x: 0, y: 0, widthCm: size, heightCm: size },
+    },
+  };
+}
+
+function fragment(
+  clothId: string,
+  x: number,
+  y: number,
+  widthCm = 10,
+  heightCm = 10,
+  id = `frag-${clothId}-${x}-${y}`
+): ClothFragment {
+  return { id, clothId, x, y, widthCm, heightCm };
+}
+
+describe('cloth fragments', () => {
+  it('measures the share of a piece inside a shaped cloth fragment', () => {
+    const piece = square('front', 0, 0);
+    const cloth = clothAsset('scrap', 'silk-ivory');
+    expect(clothFragmentOverlap(piece, fragment('scrap', 5, 0), cloth)).toBeCloseTo(0.5, 6);
+    expect(clothFragmentOverlap(piece, fragment('scrap', 7.5, 0), cloth)).toBeCloseTo(0.25, 6);
+    expect(clothFragmentOverlap(piece, fragment('scrap', 20, 20), cloth)).toBe(0);
+  });
+
+  it('respects the cloth polygon rather than its bounding box', () => {
+    const piece = square('front', 0, 0);
+    // A right triangle covering half of its own 10×10 box.
+    const cloth: ClothAsset = {
+      id: 'triangle',
+      name: 'Triangle',
+      fabricId: 'silk-ivory',
+      shape: {
+        points: [
+          { x: 0, y: 0 },
+          { x: 10, y: 0 },
+          { x: 0, y: 10 },
+        ],
+        bounds: { x: 0, y: 0, widthCm: 10, heightCm: 10 },
+      },
+    };
+    expect(clothFragmentOverlap(piece, fragment('triangle', 0, 0), cloth)).toBeCloseTo(0.5, 6);
+  });
+
+  it('writes the cloth fabric and cloth id onto covered pieces', () => {
+    const garment: PatternDocument = {
+      id: 'pattern',
+      name: 'Garment',
+      pieces: [square('front', 0, 0), square('back', 40, 0)],
+      seams: [],
+      fabricMode: 'regions',
+      clothFragments: [fragment('scrap', 5, 0)],
+    };
+    const cloths = [clothAsset('scrap', 'silk-ivory')];
+    expect(applyFabricRegions(garment, cloths)).toBe(1);
+    expect(garment.pieces[0]!.fabricId).toBe('silk-ivory');
+    expect(garment.pieces[0]!.clothId).toBe('scrap');
+    expect(garment.pieces[1]!.fabricId).toBeUndefined();
+    expect(garment.pieces[1]!.clothId).toBeUndefined();
+    expect(applyFabricRegions(garment, cloths)).toBe(0);
+  });
+
+  it('lets a fabric region clear a cloth assignment and lets the stronger cover win', () => {
+    const garment: PatternDocument = {
+      id: 'pattern',
+      name: 'Garment',
+      pieces: [square('front', 0, 0)],
+      seams: [],
+      fabricMode: 'regions',
+      fabricRegions: [region('wool-charcoal', 0, 0)],
+      clothFragments: [fragment('scrap', 0, 0)],
+    };
+    const cloths = [clothAsset('scrap', 'silk-ivory')];
+    // Equal coverage: a cloth fragment is read after regions and wins the tie.
+    applyFabricRegions(garment, cloths);
+    expect(garment.pieces[0]!.clothId).toBe('scrap');
+    expect(garment.pieces[0]!.fabricId).toBe('silk-ivory');
+
+    // A region covering all of it beats a half-covered cloth fragment.
+    garment.fabricRegions = [region('wool-charcoal', 0, 0)];
+    garment.clothFragments = [fragment('scrap', 5, 0)];
+    applyFabricRegions(garment, cloths);
+    expect(garment.pieces[0]!.fabricId).toBe('wool-charcoal');
+    expect(garment.pieces[0]!.clothId).toBeUndefined();
+  });
+
+  it('ignores fragments whose cloth is missing from the project', () => {
+    const garment: PatternDocument = {
+      id: 'pattern',
+      name: 'Garment',
+      pieces: [square('front', 0, 0)],
+      seams: [],
+      fabricMode: 'regions',
+      clothFragments: [fragment('missing', 0, 0)],
+    };
+    expect(applyFabricRegions(garment, [])).toBe(0);
+    expect(garment.pieces[0]!.fabricId).toBeUndefined();
   });
 });

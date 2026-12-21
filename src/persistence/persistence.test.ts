@@ -499,3 +499,72 @@ describe('project archive', () => {
     expect(imported.patterns.length).toBe(project.patterns.length);
   });
 });
+
+describe('project cloth assets', () => {
+  it('round-trips cloths and pattern cloth fragments through JSON and storage', async () => {
+    const project = createSmallFixture();
+    project.cloths = [
+      {
+        id: 'cloth_scrap',
+        name: 'Blue scrap',
+        fabricId: 'wool-charcoal',
+        albedoImage: PNG_1X1,
+        albedoImageName: 'blue.png',
+        shape: {
+          points: [
+            { x: 0, y: 0 },
+            { x: 40, y: 0 },
+            { x: 30, y: 25 },
+            { x: 0, y: 25 },
+          ],
+          bounds: { x: 0, y: 0, widthCm: 40, heightCm: 25 },
+        },
+      },
+    ];
+    project.patterns[1]!.clothFragments = [
+      { id: 'frag_1', clothId: 'cloth_scrap', x: 5, y: 6, widthCm: 20, heightCm: 15 },
+    ];
+
+    const parsed = parseProject(serializeProject(project));
+    expect(parsed.cloths).toHaveLength(1);
+    expect(parsed.cloths![0]!.name).toBe('Blue scrap');
+    expect(parsed.cloths![0]!.albedoImage).toBe(PNG_1X1);
+    expect(parsed.cloths![0]!.shape.points).toHaveLength(4);
+    expect(parsed.patterns[1]!.clothFragments).toEqual([
+      { id: 'frag_1', clothId: 'cloth_scrap', x: 5, y: 6, widthCm: 20, heightCm: 15 },
+    ]);
+
+    const payload = await documentToSavePayload(parsed, {
+      projectId: parsed.id,
+      revision: 1,
+    });
+    expect(payload.manifest.cloths).toHaveLength(1);
+    const hydrated = manifestToDocument(
+      payload.manifest,
+      new Map(),
+      new Map(),
+      new Map(),
+      () => ''
+    );
+    expect(hydrated.cloths).toHaveLength(1);
+    expect(hydrated.cloths![0]!.shape.bounds).toEqual({
+      x: 0,
+      y: 0,
+      widthCm: 40,
+      heightCm: 25,
+    });
+    expect(hydrated.patterns[1]!.clothFragments).toHaveLength(1);
+  });
+
+  it('fills cloths for older files and drops unreadable fragments', () => {
+    const project = createSmallFixture();
+    const raw = JSON.parse(serializeProject(project)) as Record<string, unknown>;
+    delete raw.cloths;
+    (raw.patterns as Array<{ clothFragments?: unknown }>)[1]!.clothFragments = [
+      { id: 'bad', clothId: '', x: 0, y: 0, widthCm: 10, heightCm: 10 },
+    ];
+    const parsed = parseProject(JSON.stringify(raw));
+    expect(parsed.cloths).toEqual([]);
+    expect(parsed.patterns[1]!.clothFragments).toEqual([]);
+  });
+});

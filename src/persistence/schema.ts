@@ -105,6 +105,8 @@ export type ProjectManifestV3 = {
     draftScale?: number;
   };
   patterns: PatternDocument[];
+  /** Per-project cloth assets (absent in manifests written before cloth). */
+  cloths?: ProjectDocument['cloths'];
   meshes: MeshDocumentManifest[];
   transforms: TransformManifest[];
   sims: SimManifest[];

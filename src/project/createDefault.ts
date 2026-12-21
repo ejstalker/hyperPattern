@@ -386,6 +386,7 @@ export function createDefaultProject(): ProjectDocument {
       ],
     },
     patterns: [canvasPattern, pattern],
+    cloths: [],
     meshes: [mesh],
     transforms: [transform],
     sims: [makeSim(simId, 'Drape A')],

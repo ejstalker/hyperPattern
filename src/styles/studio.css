@@ -8852,3 +8852,834 @@ textarea:focus-visible {
 .node-transform3d:not(.is-expanded) .sim-fabric-ribbon {
   display: none !important;
 }
+
+/* ---------------------------------------------------------------------------
+ * Project cloth: canvas nodes, the cloth manager and container fragments.
+ * ------------------------------------------------------------------------- */
+
+.cloth-preview-svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+
+.cloth-preview-shape {
+  opacity: 0.92;
+}
+
+.cloth-preview-texture {
+  pointer-events: none;
+}
+
+.cloth-preview-outline {
+  stroke: rgba(242, 235, 227, 0.78);
+  stroke-width: 1.2;
+  vector-effect: non-scaling-stroke;
+  pointer-events: none;
+}
+
+.cloth-preview-bounds {
+  stroke: rgba(242, 235, 227, 0.38);
+  stroke-width: 1;
+  vector-effect: non-scaling-stroke;
+  pointer-events: none;
+}
+
+/* A cloth node on the board: the asset's shape and texture above its size. */
+.canvas-node.node-cloth {
+  min-width: 100px;
+  min-height: 80px;
+}
+
+/* A scalloped 6px ripple down both side edges reads as a piece of cloth rather
+   than a plain card. The radial mask cuts the silhouette and a matching masked
+   wave line strokes the edge so the shape is clear against the dark board. */
+.canvas-node.node-cloth:not(.is-expanded) {
+  box-shadow: none;
+  filter: drop-shadow(0 8px 24px rgba(0, 0, 0, 0.35));
+  -webkit-mask-image:
+    radial-gradient(circle at 0 50%, transparent 2.95px, #000 3.05px),
+    radial-gradient(circle at 100% 50%, transparent 2.95px, #000 3.05px);
+  -webkit-mask-size: 100% 6px, 100% 6px;
+  -webkit-mask-repeat: repeat-y;
+  -webkit-mask-composite: source-in;
+  mask-image:
+    radial-gradient(circle at 0 50%, transparent 2.95px, #000 3.05px),
+    radial-gradient(circle at 100% 50%, transparent 2.95px, #000 3.05px);
+  mask-size: 100% 6px, 100% 6px;
+  mask-repeat: repeat-y;
+  mask-composite: intersect;
+}
+
+.canvas-node.node-cloth:not(.is-expanded)::before,
+.canvas-node.node-cloth:not(.is-expanded)::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 6px;
+  z-index: 7;
+  pointer-events: none;
+  background-color: #9a8c76;
+  clip-path: inset(8px 0);
+  -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='6' height='6' viewBox='0 0 6 6'%3E%3Cpath d='M 1.9 0 A 3.55 3.55 0 0 1 1.9 6' fill='none' stroke='%23fff' stroke-width='1.1'/%3E%3C/svg%3E");
+  -webkit-mask-size: 6px 6px;
+  -webkit-mask-repeat: repeat-y;
+  mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='6' height='6' viewBox='0 0 6 6'%3E%3Cpath d='M 1.9 0 A 3.55 3.55 0 0 1 1.9 6' fill='none' stroke='%23fff' stroke-width='1.1'/%3E%3C/svg%3E");
+  mask-size: 6px 6px;
+  mask-repeat: repeat-y;
+}
+
+.canvas-node.node-cloth:not(.is-expanded)::before {
+  left: 0;
+}
+
+.canvas-node.node-cloth:not(.is-expanded)::after {
+  right: 0;
+  transform: scaleX(-1);
+}
+
+.canvas-node.node-cloth:not(.is-expanded).selected {
+  filter: drop-shadow(0 0 1px var(--accent-2)) drop-shadow(0 8px 24px rgba(0, 0, 0, 0.35));
+}
+
+.canvas-node.node-cloth:not(.is-expanded).selected::before,
+.canvas-node.node-cloth:not(.is-expanded).selected::after {
+  background-color: var(--accent-2);
+}
+
+.canvas-node.node-cloth > .node-body,
+.canvas-node.node-cloth .node-expand-main > .node-body {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: color-mix(in srgb, var(--bg) 60%, var(--panel));
+}
+
+.cloth-node-preview {
+  flex: 1;
+  min-height: 0;
+  padding: 12px 10px 8px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.cloth-node-preview .cloth-preview-svg {
+  max-height: 100%;
+  max-width: 100%;
+}
+
+/* Expanded cloth node: the preview becomes the polygon editor, with the
+   pattern editor's tool rail over it and the cloth's own fill/texture inside. */
+.cloth-node-preview.is-cloth-editing {
+  position: relative;
+  align-items: stretch;
+  justify-content: stretch;
+  padding: 12px 16px 10px 64px;
+}
+
+.cloth-node-preview .cloth-node-toolbar.pattern-toolbar {
+  left: 10px;
+  top: 12px;
+  bottom: auto;
+}
+
+.cloth-node-shape-svg {
+  display: block;
+  flex: 1;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  touch-action: none;
+  user-select: none;
+}
+
+.cloth-node-shape-svg.is-add {
+  cursor: crosshair;
+}
+
+.cloth-node-shape-svg.is-panning {
+  cursor: grabbing;
+}
+
+.cloth-node-zoom {
+  position: absolute;
+  right: 12px;
+  bottom: 10px;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: rgba(28, 26, 23, 0.92);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
+  color: var(--muted);
+  font: 10px var(--mono);
+}
+
+.cloth-node-zoom button {
+  min-width: 24px;
+  height: 24px;
+  padding: 0 6px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--ink);
+  font: 12px var(--mono);
+  line-height: 1;
+  cursor: pointer;
+}
+
+.cloth-node-zoom button:hover {
+  border-color: var(--border);
+  background: var(--panel);
+}
+
+.cloth-node-zoom button.active {
+  background: var(--accent);
+  color: #fff;
+}
+
+.cloth-node-zoom button.active:hover {
+  background: var(--accent);
+  color: #fff;
+}
+
+.cloth-node-zoom-readout {
+  min-width: 38px;
+  text-align: center;
+}
+
+.cloth-shape-stage {
+  fill: rgba(255, 255, 255, 0.015);
+  pointer-events: all;
+}
+
+.cloth-shape-vertex {
+  stroke-width: 1.5px;
+  vector-effect: non-scaling-stroke;
+  touch-action: none;
+}
+
+.cloth-node-meta {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 8px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-elev);
+  color: var(--muted);
+  font: 10px var(--mono);
+  white-space: nowrap;
+}
+
+.cloth-node-fabric {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-align: right;
+}
+
+.cloth-node-missing {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 12px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.node-cloth.is-missing-cloth {
+  border-color: #a33;
+}
+
+/* Texture state in the cloth node's right-hand inspector. */
+.cloth-inspector-texture {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 10px 0;
+  padding: 10px 0;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.cloth-inspector-texture .fabric-texture-label {
+  flex: 0 0 100%;
+  min-width: 0;
+  color: var(--ink);
+  font-size: 12px;
+}
+
+.cloth-inspector-texture .fabric-texture-thumb,
+.cloth-texture-swatch {
+  width: 42px;
+  height: 42px;
+  flex: 0 0 auto;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+}
+
+.cloth-inspector-texture .fabric-texture-thumb {
+  object-fit: cover;
+}
+
+.cloth-texture-status {
+  flex: 1 1 120px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.cloth-texture-state {
+  color: var(--ink);
+  font-size: 12px;
+}
+
+.cloth-texture-state.is-custom {
+  font-weight: 600;
+}
+
+.cloth-texture-status .fabric-texture-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cloth-inspector-texture .cloth-texture-actions {
+  flex: 1 0 100%;
+  display: flex;
+  gap: 6px;
+}
+
+.studio-inspector .cloth-inspector-texture button {
+  margin-top: 0;
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--panel);
+  color: var(--ink);
+  font: 11px var(--mono);
+}
+
+.studio-inspector .cloth-inspector-texture button:hover {
+  border-color: var(--accent);
+}
+
+.cloth-shape-hint {
+  margin-top: 6px;
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+/* The cloth manager modal. */
+.cloth-modal {
+  width: min(1040px, 96vw);
+  height: min(740px, 90vh);
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.cloth-modal .studio-modal-header {
+  flex: 0 0 auto;
+  padding: 16px 20px 12px;
+  margin-bottom: 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.cloth-layout {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 230px minmax(0, 1fr);
+}
+
+.cloth-list-side {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border-right: 1px solid var(--border);
+  background: color-mix(in srgb, var(--bg) 55%, transparent);
+}
+
+.cloth-list {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 0 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.cloth-modal .cloth-tab {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink);
+  text-align: left;
+  cursor: pointer;
+  font: inherit;
+}
+
+.cloth-modal .cloth-tab:hover {
+  background: #3a342c;
+}
+
+.cloth-modal .cloth-tab.is-active {
+  background: #3a342c;
+  border-color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+
+.cloth-tab-thumb {
+  width: 42px;
+  height: 42px;
+  flex: 0 0 auto;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--panel);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+
+.cloth-tab-preview {
+  width: 100%;
+  height: 100%;
+}
+
+.cloth-tab-text {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.cloth-tab-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+}
+
+.cloth-tab-meta {
+  color: var(--muted);
+  font: 10px var(--mono);
+}
+
+.cloth-list-footer {
+  flex: 0 0 auto;
+  padding: 8px 10px;
+  border-top: 1px solid var(--border);
+  display: flex;
+}
+
+.cloth-modal .cloth-list-footer button {
+  flex: 1;
+}
+
+.cloth-body {
+  min-height: 0;
+  overflow: auto;
+  padding: 16px 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.cloth-empty {
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.cloth-editor-top {
+  display: grid;
+  grid-template-columns: minmax(200px, 280px) minmax(0, 1fr);
+  gap: 18px;
+  align-items: start;
+}
+
+.cloth-editor-preview {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--bg) 50%, var(--panel));
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 180px;
+}
+
+.cloth-editor-preview .cloth-preview-svg {
+  width: 100%;
+  max-height: 200px;
+  flex: 1;
+  min-height: 0;
+}
+
+.cloth-preview-size {
+  color: var(--muted);
+  font: 10px var(--mono);
+}
+
+.cloth-editor-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.cloth-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.cloth-field input[type='text'],
+.cloth-field select {
+  padding: 5px 7px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--panel);
+  color: var(--ink);
+  font: inherit;
+}
+
+.cloth-texture {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.cloth-modal .cloth-texture button {
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--panel);
+  color: var(--ink);
+  font: 11px var(--mono);
+  cursor: pointer;
+}
+
+.cloth-modal .cloth-texture button:hover {
+  border-color: var(--accent);
+}
+
+.cloth-shape-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border-top: 1px solid var(--border);
+  padding-top: 14px;
+}
+
+.cloth-shape-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.cloth-shape-title {
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 650;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.cloth-shape-meta {
+  color: var(--muted);
+  font: 10px var(--mono);
+}
+
+.cloth-shape-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.cloth-shape-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.cloth-shape-field input {
+  width: 76px;
+  padding: 3px 5px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--panel);
+  color: var(--ink);
+  font: 11px var(--mono);
+}
+
+.cloth-modal .cloth-shape-toolbar button {
+  padding: 3px 8px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--panel);
+  color: var(--ink);
+  font: 11px var(--mono);
+  cursor: pointer;
+}
+
+.cloth-modal .cloth-shape-toolbar button:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+
+.cloth-shape-hint {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.cloth-shape-editor {
+  min-height: 240px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--bg) 55%, transparent);
+}
+
+.cloth-shape-svg {
+  display: block;
+  width: 100%;
+  height: 260px;
+  touch-action: none;
+  user-select: none;
+}
+
+.cloth-shape-stage {
+  fill: rgba(255, 255, 255, 0.015);
+}
+
+.cloth-shape-bounds {
+  fill: none;
+  stroke: rgba(242, 235, 227, 0.35);
+  stroke-width: 1;
+  stroke-dasharray: 5 4;
+  vector-effect: non-scaling-stroke;
+  pointer-events: none;
+}
+
+.cloth-shape-fill {
+  opacity: 0.86;
+  pointer-events: none;
+}
+
+.cloth-shape-outline {
+  stroke: rgba(242, 235, 227, 0.72);
+  stroke-width: 1.4;
+  vector-effect: non-scaling-stroke;
+  pointer-events: none;
+}
+
+.cloth-shape-edge {
+  stroke: rgba(255, 255, 255, 0.001);
+  cursor: copy;
+  pointer-events: stroke;
+}
+
+.cloth-shape-vertex {
+  fill: var(--bg-elev);
+  stroke: var(--accent);
+  stroke-width: 1.5;
+  vector-effect: non-scaling-stroke;
+  cursor: grab;
+}
+
+.cloth-shape-vertex:hover,
+.cloth-shape-vertex.is-selected {
+  fill: var(--accent);
+  stroke: #fff;
+}
+
+/* Add cloth and cloth fragments over the pattern in Fabric → Visualize pieces. */
+.pattern-fabric-cloth-menu {
+  position: relative;
+  flex: 0 0 auto;
+}
+
+.pattern-fabric-add-cloth {
+  padding: 3px 8px;
+  border: 1px dashed var(--border);
+  border-radius: 4px;
+  background: var(--panel);
+  color: var(--muted);
+  font: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.pattern-fabric-add-cloth:hover,
+.pattern-fabric-add-cloth[aria-expanded='true'] {
+  border-color: var(--accent-2);
+  color: var(--ink);
+}
+
+.pattern-cloth-menu {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 6px);
+  z-index: 4;
+  width: max-content;
+  min-width: 230px;
+  max-width: min(330px, calc(100vw - 40px));
+  max-height: min(45vh, 380px);
+  overflow: auto;
+  padding: 5px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: rgba(28, 26, 23, 0.98);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  scrollbar-width: thin;
+}
+
+.pattern-cloth-menu-title {
+  padding: 4px 6px;
+  color: var(--muted);
+  font: 800 10px var(--mono);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.pattern-cloth-menu-empty {
+  margin: 4px 6px;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.pattern-cloth-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 5px 6px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: none;
+  color: var(--ink);
+  text-align: left;
+  cursor: pointer;
+  font: inherit;
+}
+
+.pattern-cloth-menu-item:hover {
+  border-color: var(--border);
+  background: var(--panel);
+}
+
+.pattern-cloth-menu-swatch {
+  width: 34px;
+  height: 34px;
+  flex: 0 0 auto;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg-elev);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+
+.pattern-cloth-menu-preview {
+  width: 100%;
+  height: 100%;
+}
+
+.pattern-cloth-menu-text {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.pattern-cloth-menu-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+}
+
+.pattern-cloth-menu-meta {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted);
+  font: 10px var(--mono);
+}
+
+.pattern-cloth-menu-manage {
+  margin-top: 3px;
+  padding: 5px 8px;
+  border: none;
+  border-top: 1px solid var(--border);
+  border-radius: 0;
+  background: none;
+  color: var(--muted);
+  font: 11px var(--mono);
+  text-align: left;
+  cursor: pointer;
+}
+
+.pattern-cloth-menu-manage:hover {
+  color: var(--ink);
+}
+
+.pattern-cloth-fragment {
+  cursor: move;
+}
+
+.pattern-cloth-fragment-image,
+.pattern-cloth-fragment-outline,
+.pattern-cloth-fragment-bounds {
+  pointer-events: none;
+}
+
+.pattern-cloth-fragment-label {
+  fill: var(--ink);
+  stroke: var(--bg);
+  paint-order: stroke;
+  font-family: var(--font);
+  font-weight: 600;
+  pointer-events: none;
+}

@@ -2,7 +2,7 @@ import type { CanvasNode, ProjectDocument } from './types';
 
 /** The document a canvas node stands for. Notes and image references carry their
  *  own content, so they have nothing to link to. */
-export type DuplicateKind = 'pattern' | 'mesh' | 'transform' | 'sim';
+export type DuplicateKind = 'pattern' | 'mesh' | 'transform' | 'sim' | 'cloth';
 
 /** Old entity id → the id its copy is given, per kind, for one duplicate gesture. */
 export type DuplicateLinks = Record<DuplicateKind, Map<string, string>>;
@@ -19,7 +19,8 @@ export function emptyDuplicateLinks(): DuplicateLinks {
     pattern: new Map(),
     mesh: new Map(),
     transform: new Map(),
-    sim: new Map()
+    sim: new Map(),
+    cloth: new Map()
   };
 }
 
@@ -33,6 +34,8 @@ export function nodeEntity(node: CanvasNode): { kind: DuplicateKind; id: string 
       return { kind: 'transform', id: node.transformId };
     case 'simViewport':
       return { kind: 'sim', id: node.simId };
+    case 'cloth':
+      return { kind: 'cloth', id: node.clothId };
     default:
       return null;
   }
@@ -53,6 +56,8 @@ function hasDocument(
       return project.transforms.some((t) => t.id === entity.id);
     case 'sim':
       return project.sims.some((s) => s.id === entity.id);
+    case 'cloth':
+      return (project.cloths ?? []).some((c) => c.id === entity.id);
   }
 }
 

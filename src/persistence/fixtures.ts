@@ -33,6 +33,7 @@ export function createSmallFixture(): ProjectDocument {
       },
       { id: patternId, name: 'P', pieces: [piece], seams: [] },
     ],
+    cloths: [],
     meshes: [
       {
         id: meshId,

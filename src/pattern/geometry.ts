@@ -801,6 +801,7 @@ export function clonePatternPiece(
     seamAllowance: remapSeamAllowance(piece.seamAllowance, pointIdMap),
     uv: piece.uv ? { ...piece.uv } : undefined,
     fabricId: piece.fabricId,
+    clothId: piece.clothId,
   };
 }
 
@@ -885,6 +886,7 @@ export function mirrorClonePatternPiece(
     seamAllowance: remapSeamAllowance(piece.seamAllowance, pointIdMap),
     uv: piece.uv ? { ...piece.uv } : undefined,
     fabricId: piece.fabricId,
+    clothId: piece.clothId,
   };
 }
 

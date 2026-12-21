@@ -4,16 +4,21 @@
  * A region is a rectangle in the pattern's own centimetres. In `regions` mode a
  * piece wears the fabric of the region covering at least half of its cloth; the
  * piece keeps a plain `fabricId`, so meshing, draping and export need no special
- * case for how that fabric was chosen.
+ * case for how that fabric was chosen. Cloth fragments add shaped pieces from
+ * the project's cloth assets, which can also supply a custom albedo texture.
  */
 import type {
+  ClothAsset,
+  ClothFragment,
   FabricAssignmentMode,
   FabricRegion,
   PatternDocument,
   PatternPiece,
   Vec2,
 } from '../project/types';
+import { clothFragmentPolygon, pieceCanTakeClothFragment } from '../cloth/cloth';
 import { pieceToPolyline } from './geometry';
+import { polygonsIntersectionArea, triangulatePolygon } from './polygonIntersection';
 import { polygonArea } from './ringDraft';
 
 /** How much of a piece must lie inside a region before it wears its fabric. */
@@ -121,23 +126,104 @@ export function fabricForPiece(
   return covered ? fabricId : undefined;
 }
 
+/** How much of a piece's cloth lies inside a project cloth fragment, 0..1. */
+export function clothFragmentOverlap(
+  piece: PatternPiece,
+  fragment: ClothFragment,
+  cloth: ClothAsset
+): number {
+  if (!pieceCanTakeClothFragment(piece)) return 0;
+  if (!(fragment.widthCm > 0) || !(fragment.heightCm > 0)) return 0;
+  const fragmentPolygon = clothFragmentPolygon(fragment, cloth);
+  if (fragmentPolygon.length < 3) return 0;
+  const fragmentTriangles = triangulatePolygon(fragmentPolygon);
+  if (fragmentTriangles.length === 0) return 0;
+
+  const outline = pieceToPolyline(piece.points, true);
+  const outlineArea = Math.abs(polygonArea(outline));
+  if (!(outlineArea > 0)) return 0;
+  const holes = (piece.holes ?? []).map((ring) => pieceToPolyline(ring, true));
+  const holeArea = holes.reduce((sum, ring) => sum + Math.abs(polygonArea(ring)), 0);
+  const clothArea = Math.max(0, outlineArea - holeArea);
+  if (!(clothArea > 0)) return 0;
+
+  const inside = polygonsIntersectionArea(outline, fragmentPolygon, undefined, fragmentTriangles);
+  const holesInside = holes.reduce(
+    (sum, ring) => sum + polygonsIntersectionArea(ring, fragmentPolygon, undefined, fragmentTriangles),
+    0
+  );
+  return Math.min(1, Math.max(0, (inside - holesInside) / clothArea));
+}
+
+export type PieceFabricAssignment = {
+  fabricId: string | null;
+  clothId: string | null;
+};
+
 /**
- * Write the regions' fabrics onto the pieces they cover.
+ * The assignment a piece should get from the regions and cloth fragments that
+ * cover at least half of it. `undefined` means nothing covers it, so its
+ * existing assignment is left alone.
+ */
+export function fabricAssignmentForPiece(
+  piece: PatternPiece,
+  pattern: Pick<PatternDocument, 'fabricRegions' | 'clothFragments'>,
+  cloths: readonly ClothAsset[]
+): PieceFabricAssignment | undefined {
+  const regions = pattern.fabricRegions ?? [];
+  const fragments = pattern.clothFragments ?? [];
+  let best = FABRIC_REGION_MIN_OVERLAP;
+  let covered = false;
+  let assignment: PieceFabricAssignment = { fabricId: null, clothId: null };
+  for (const region of regions) {
+    const overlap = fabricRegionOverlap(piece, region);
+    // A later item is drawn on top, so it wins a tie.
+    if (overlap >= best) {
+      best = overlap;
+      covered = true;
+      assignment = { fabricId: region.fabricId, clothId: null };
+    }
+  }
+  for (const fragment of fragments) {
+    const cloth = cloths.find((entry) => entry.id === fragment.clothId);
+    if (!cloth) continue;
+    const overlap = clothFragmentOverlap(piece, fragment, cloth);
+    if (overlap >= best) {
+      best = overlap;
+      covered = true;
+      assignment = { fabricId: cloth.fabricId, clothId: cloth.id };
+    }
+  }
+  return covered ? assignment : undefined;
+}
+
+/**
+ * Write the regions' and cloth fragments' assignments onto the pieces they
+ * cover.
  *
- * A rectangle only paints what lies under it: pieces no rectangle covers keep
- * whatever fabric they already had, so switching to this mode (or drawing a
- * rectangle somewhere else) cannot wipe assignments made another way. Returns
+ * A rectangle or fragment only paints what lies under it: pieces nothing covers
+ * keep whatever fabric they already had, so switching to this mode (or drawing
+ * a rectangle somewhere else) cannot wipe assignments made another way. Returns
  * how many pieces changed.
  */
-export function applyFabricRegions(pattern: PatternDocument): number {
-  const regions = pattern.fabricRegions ?? [];
+export function applyFabricRegions(
+  pattern: PatternDocument,
+  cloths: readonly ClothAsset[] = []
+): number {
   let changed = 0;
   for (const piece of pattern.pieces) {
-    const next = fabricForPiece(piece, regions);
+    const next = fabricAssignmentForPiece(piece, pattern, cloths);
     if (next === undefined) continue;
-    if ((piece.fabricId ?? null) === next) continue;
-    if (next) piece.fabricId = next;
+    if (
+      (piece.fabricId ?? null) === next.fabricId &&
+      (piece.clothId ?? null) === next.clothId
+    ) {
+      continue;
+    }
+    if (next.fabricId) piece.fabricId = next.fabricId;
     else delete piece.fabricId;
+    if (next.clothId) piece.clothId = next.clothId;
+    else delete piece.clothId;
     changed++;
   }
   return changed;

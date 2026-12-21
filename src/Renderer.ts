@@ -20,6 +20,7 @@ import { Environment, shadingModeLabel, type ShadingMode } from './render/enviro
 import { cylinderGeometry } from './render/cylinder';
 import { MaterialLibrary, PEDESTAL_DARKENING, type MaterialParams } from './render/materials';
 import { FabricLibrary, materialForVariant } from './fabrics/library';
+import type { ClothAsset } from './project/types';
 import type { StaticFabricCloth } from './fabrics/previewCloth';
 import type { ClothFloor } from './sim/ClothSimulator';
 
@@ -27,6 +28,15 @@ export type RenderableCloth = Cloth | SimpleCloth | ClothSimulator | StaticFabri
 
 /** The PBR floor pedestal is 12 inches tall. */
 const CYLINDER_HEIGHT_WORLD = inchesToOrbitWorld(12);
+
+type FabricTextureEntry = {
+    url: string | null;
+    loading: string | null;
+    texture: GPUTexture | null;
+    view: GPUTextureView | null;
+    options: GPUBuffer;
+    groups: WeakMap<GPURenderPipeline, GPUBindGroup>;
+};
 
 /**
  * Vertex layout of the cloth pass: positions, normals, and the optional strain
@@ -191,18 +201,14 @@ export class Renderer {
     /** The studio's fabrics, and which variant each piece was given. */
     private fabrics: FabricLibrary | null = null;
     private fabricAssignments = new Map<string, string>();
-    /** Per-fabric albedo textures, created lazily as their variants are drawn. */
-    private fabricTextures = new Map<
-        string,
-        {
-            url: string | null;
-            loading: string | null;
-            texture: GPUTexture | null;
-            view: GPUTextureView | null;
-            options: GPUBuffer;
-            groups: WeakMap<GPURenderPipeline, GPUBindGroup>;
-        }
-    >();
+    /** Project cloths and which cloth each piece was cut from. */
+    private cloths = new Map<string, ClothAsset>();
+    private clothAssignments = new Map<string, string>();
+    /**
+     * Per-fabric and per-cloth albedo textures, created lazily as they are drawn.
+     * Variants are keyed by their id and cloths by `cloth:<id>`.
+     */
+    private fabricTextures = new Map<string, FabricTextureEntry>();
     /** Per-piece lighting blocks, grown when a drape has more pieces. */
     private clothLightingBytes = 256;
     /** Index runs per cloth, keyed by its index buffer (stable for a mesh). */
@@ -1025,6 +1031,27 @@ export class Renderer {
         this.clothLightingGroups = new WeakMap();
     }
 
+    /** Share the project's cloth assets; their albedo textures are loaded on demand. */
+    attachCloths(cloths: readonly ClothAsset[]): void {
+        this.cloths = new Map(cloths.map((cloth) => [cloth.id, cloth]));
+    }
+
+    /** Which project cloth each piece was cut from, by piece id. */
+    setClothAssignments(assignments: ReadonlyMap<string, string>): void {
+        if (assignments.size === this.clothAssignments.size) {
+            let same = true;
+            for (const [pieceId, clothId] of assignments) {
+                if (this.clothAssignments.get(pieceId) !== clothId) {
+                    same = false;
+                    break;
+                }
+            }
+            if (same) return;
+        }
+        this.clothAssignments = new Map(assignments);
+        this.clothLightingGroups = new WeakMap();
+    }
+
     /** Whether a cloth albedo image is actually uploaded and sampling. */
     private writeAlbedoOptions(): void {
         if (!this.albedoOptionsBuffer) return;
@@ -1109,36 +1136,32 @@ export class Renderer {
     }
 
     /**
-     * Follow every fabric variant's image. Entries are kept per variant so a
-     * piece made of wool never sees the silk texture, and a variant whose image
-     * was cleared falls back to its colour.
+     * Follow every fabric variant's and project cloth's image. Entries are kept
+     * per variant/cloth so a piece made of wool never sees the silk texture, and
+     * an image that was cleared falls back to its colour.
      */
     private syncFabricTextures(): void {
-        const fabrics = this.fabrics;
-        if (!fabrics) return;
-        const live = new Set(fabrics.variants.map((variant) => variant.id));
+        const wanted = new Map<string, string | null>();
+        if (this.fabrics) {
+            for (const variant of this.fabrics.variants) {
+                wanted.set(variant.id, variant.albedoImage ?? null);
+            }
+        }
+        for (const cloth of this.cloths.values()) {
+            if (cloth.albedoImage) wanted.set(`cloth:${cloth.id}`, cloth.albedoImage);
+        }
         for (const id of [...this.fabricTextures.keys()]) {
-            if (!live.has(id)) {
+            if (!wanted.has(id)) {
                 const entry = this.fabricTextures.get(id);
                 entry?.texture?.destroy();
                 this.fabricTextures.delete(id);
             }
         }
-        for (const variant of fabrics.variants) this.ensureFabricTexture(variant);
+        for (const [key, url] of wanted) this.ensureFabricTexture(key, url);
     }
 
-    private ensureFabricTexture(variant: {
-        id: string;
-        albedoImage?: string;
-    }): {
-        url: string | null;
-        loading: string | null;
-        texture: GPUTexture | null;
-        view: GPUTextureView | null;
-        options: GPUBuffer;
-        groups: WeakMap<GPURenderPipeline, GPUBindGroup>;
-    } {
-        let entry = this.fabricTextures.get(variant.id);
+    private ensureFabricTexture(key: string, url: string | null): FabricTextureEntry {
+        let entry = this.fabricTextures.get(key);
         if (!entry) {
             const options = this.device.createBuffer({
                 size: 16,
@@ -1153,9 +1176,8 @@ export class Renderer {
                 options,
                 groups: new WeakMap(),
             };
-            this.fabricTextures.set(variant.id, entry);
+            this.fabricTextures.set(key, entry);
         }
-        const url = variant.albedoImage ?? null;
         if (url !== entry.url) {
             entry.url = url;
             entry.loading = null;
@@ -1166,23 +1188,16 @@ export class Renderer {
             this.device.queue.writeBuffer(entry.options, 0, new Float32Array([0, 0, 0, 0]));
             if (url) {
                 entry.loading = url;
-                void this.loadFabricTexture(variant.id, url, entry);
+                void this.loadFabricTexture(key, url, entry);
             }
         }
         return entry;
     }
 
     private async loadFabricTexture(
-        variantId: string,
+        textureKey: string,
         url: string,
-        entry: {
-            url: string | null;
-            loading: string | null;
-            texture: GPUTexture | null;
-            view: GPUTextureView | null;
-            options: GPUBuffer;
-            groups: WeakMap<GPURenderPipeline, GPUBindGroup>;
-        }
+        entry: FabricTextureEntry
     ): Promise<void> {
         try {
             const response = await fetch(url);
@@ -1199,7 +1214,7 @@ export class Renderer {
                 bitmap.close();
                 bitmap = resized;
             }
-            if (entry.url !== url || this.fabricTextures.get(variantId) !== entry) {
+            if (entry.url !== url || this.fabricTextures.get(textureKey) !== entry) {
                 bitmap.close();
                 return;
             }
@@ -1228,14 +1243,14 @@ export class Renderer {
         }
     }
 
-    /** Group 2 for a fabric variant on a given cloth pipeline. */
+    /** Group 2 for a fabric variant or project cloth on a given cloth pipeline. */
     private fabricAlbedoBindGroup(
         pipeline: GPURenderPipeline,
-        variantId: string
+        textureKey: string
     ): GPUBindGroup | null {
-        const variant = this.fabrics?.variantById(variantId);
-        if (!variant || !this.albedoSampler) return null;
-        const entry = this.ensureFabricTexture(variant);
+        if (!this.albedoSampler) return null;
+        const entry = this.fabricTextures.get(textureKey);
+        if (!entry) return null;
         const cached = entry.groups.get(pipeline);
         if (cached) return cached;
         const view = entry.view ?? this.defaultAlbedoView;
@@ -1303,14 +1318,26 @@ export class Renderer {
     }
 
     /**
-     * The material a piece is made of: its fabric variant when it has one, and
-     * the cloth material otherwise.
+     * The material a piece is made of: its project cloth when it was cut from
+     * one (custom albedo over the fabric's colour/PBR), else its fabric variant,
+     * else the drape's own cloth material.
      */
-    private pieceMaterial(pieceId: string): { material: MaterialParams; variantId: string | null } {
-        const variantId = this.fabricAssignments.get(pieceId) ?? null;
+    private pieceMaterial(pieceId: string): {
+        material: MaterialParams;
+        textureKey: string | null;
+    } {
+        const clothId = this.clothAssignments.get(pieceId) ?? null;
+        const cloth = clothId ? this.cloths.get(clothId) ?? null : null;
+        const variantId = cloth ? cloth.fabricId : this.fabricAssignments.get(pieceId) ?? null;
         const variant = this.fabrics?.variantById(variantId) ?? null;
-        if (variant) return { material: materialForVariant(variant), variantId: variant.id };
-        return { material: this.clothMaterial(), variantId: null };
+        const material = variant ? materialForVariant(variant) : this.clothMaterial();
+        if (cloth?.albedoImage) {
+            material.albedoImage = cloth.albedoImage;
+            material.albedoImageName = cloth.albedoImageName;
+            return { material, textureKey: `cloth:${cloth.id}` };
+        }
+        if (variant) return { material, textureKey: variant.id };
+        return { material, textureKey: null };
     }
 
     /** Write one material block per draw run, past the shared base block. */
@@ -1673,7 +1700,9 @@ export class Renderer {
         // shared base block. With no fabric assignments this is the old single
         // write and the old single draw.
         const clothRuns =
-            this.fabrics && this.fabricAssignments.size > 0 ? this.clothRuns(cloth) : [];
+            this.fabricAssignments.size > 0 || this.clothAssignments.size > 0
+                ? this.clothRuns(cloth)
+                : [];
         if (clothRuns.length > 0) {
             this.writeClothLightingBlocks(lightingData, clothRuns);
         } else {
@@ -1832,9 +1861,9 @@ export class Renderer {
                 }
                 clothRuns.forEach((run, index) => {
                     const group = this.clothBindGroupAt(pipeline, (index + 1) * 256);
-                    const { variantId } = this.pieceMaterial(run.pieceId);
+                    const { textureKey } = this.pieceMaterial(run.pieceId);
                     const albedo =
-                        (variantId && this.fabricAlbedoBindGroup(pipeline, variantId)) ||
+                        (textureKey && this.fabricAlbedoBindGroup(pipeline, textureKey)) ||
                         this.albedoBindGroup(pipeline);
                     if (albedo) target.setBindGroup(2, albedo);
                     bindClothBuffers(target, group);

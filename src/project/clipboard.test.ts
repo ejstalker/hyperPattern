@@ -353,3 +353,82 @@ describe('clipboard: payloads', () => {
     expect(describeClipboard(getClipboard()!)).toBe('Copied 1 node');
   });
 });
+
+describe('clipboard: project cloth', () => {
+  const cloth = () => ({
+    id: 'cloth_scrap',
+    name: 'Scrap',
+    fabricId: 'wool-charcoal',
+    shape: {
+      points: [
+        { x: 0, y: 0 },
+        { x: 30, y: 0 },
+        { x: 30, y: 20 },
+        { x: 0, y: 20 },
+      ],
+      bounds: { x: 0, y: 0, widthCm: 30, heightCm: 20 },
+    },
+  });
+
+  it('copies a cloth node with its asset and mints a fresh asset on paste', () => {
+    const source = createSmallFixture();
+    source.cloths = [cloth()];
+    source.canvas.nodes.push({
+      type: 'cloth',
+      id: 'node_cloth',
+      clothId: 'cloth_scrap',
+      x: 10,
+      y: 20,
+      width: 120,
+      height: 90,
+      zIndex: 1,
+    });
+    const clip = copyNodes(source, ['node_cloth'])!;
+    expect(clip.cloths).toHaveLength(1);
+
+    const target = createSmallFixture();
+    const ids = pasteNodes(target, clip, {
+      x: 100,
+      y: 100,
+      zIndex: 5,
+      newId: (prefix) => uid(prefix),
+    });
+    const pasted = target.canvas.nodes.find((node) => node.id === ids[0])!;
+    if (pasted.type !== 'cloth') throw new Error('expected a cloth node');
+    expect(pasted.clothId).not.toBe('cloth_scrap');
+    expect(target.cloths).toHaveLength(1);
+    expect(target.cloths![0]!.id).toBe(pasted.clothId);
+    expect(target.cloths![0]!.name).toContain('copy');
+  });
+
+  it('brings the cloth assets a copied pattern’s fragments reference', () => {
+    const source = createSmallFixture();
+    source.cloths = [cloth()];
+    source.patterns[1]!.clothFragments = [
+      { id: 'frag_a', clothId: 'cloth_scrap', x: 2, y: 3, widthCm: 20, heightCm: 15 },
+    ];
+    const frame = withFrame(source, source.patterns[1]!.id);
+    const clip = copyNodes(source, [frame.id])!;
+    expect(clip.cloths).toHaveLength(1);
+
+    const target = createSmallFixture();
+    target.patterns = [];
+    target.meshes = [];
+    target.transforms = [];
+    target.sims = [];
+    target.canvas.nodes = [];
+    const ids = pasteNodes(target, clip, {
+      x: 0,
+      y: 0,
+      zIndex: 1,
+      newId: (prefix) => uid(prefix),
+    });
+    const pasted = target.canvas.nodes.find((node) => node.id === ids[0])!;
+    if (pasted.type !== 'patternFrame') throw new Error('expected a container');
+    const pattern = target.patterns.find((entry) => entry.id === pasted.patternId)!;
+    expect(pattern.clothFragments).toHaveLength(1);
+    expect(target.cloths).toHaveLength(1);
+    expect(pattern.clothFragments![0]!.clothId).toBe(target.cloths![0]!.id);
+    expect(pattern.clothFragments![0]!.id).not.toBe('frag_a');
+  });
+});

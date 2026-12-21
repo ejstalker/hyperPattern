@@ -1,5 +1,6 @@
 import type {
   CanvasNode,
+  ClothAsset,
   MeshDocument,
   MeshSimAssignment,
   MeshTransformAssignment,
@@ -32,6 +33,7 @@ export const CLIPBOARD_VERSION = 1;
 /** Documents a node copy drags along so it still works where it lands. */
 export type ClipboardDocuments = {
   patterns: PatternDocument[];
+  cloths: ClothAsset[];
   meshes: MeshDocument[];
   transforms: Transform3dInstance[];
   sims: SimInstance[];
@@ -138,14 +140,23 @@ function collectDocuments(
   nodes: readonly CanvasNode[]
 ): ClipboardDocuments {
   const patterns = new Map<string, PatternDocument>();
+  const cloths = new Map<string, ClothAsset>();
   const meshes = new Map<string, MeshDocument>();
   const transforms = new Map<string, Transform3dInstance>();
   const sims = new Map<string, SimInstance>();
 
+  const wantCloth = (id: string): void => {
+    if (cloths.has(id)) return;
+    const cloth = (project.cloths ?? []).find((entry) => entry.id === id);
+    if (cloth) cloths.set(id, cloth);
+  };
   const wantPattern = (id: string): void => {
     if (patterns.has(id)) return;
     const pattern = project.patterns.find((p) => p.id === id);
-    if (pattern) patterns.set(id, pattern);
+    if (pattern) {
+      patterns.set(id, pattern);
+      for (const fragment of pattern.clothFragments ?? []) wantCloth(fragment.clothId);
+    }
   };
   const wantMesh = (id: string): void => {
     if (meshes.has(id)) return;
@@ -185,6 +196,9 @@ function collectDocuments(
       case 'simViewport':
         wantSim(node.simId);
         break;
+      case 'cloth':
+        wantCloth(node.clothId);
+        break;
       default:
         break;
     }
@@ -194,6 +208,7 @@ function collectDocuments(
   // reaching out to a document left behind would be a thread to nothing.
   return {
     patterns: [...patterns.values()],
+    cloths: [...cloths.values()],
     meshes: [...meshes.values()],
     transforms: [...transforms.values()],
     sims: [...sims.values()],
@@ -236,6 +251,7 @@ export function copyNodes(
     })),
     origin: { x: originX, y: originY },
     patterns: structuredClone(docs.patterns),
+    cloths: structuredClone(docs.cloths),
     meshes: structuredClone(docs.meshes),
     transforms: structuredClone(docs.transforms),
     sims: structuredClone(docs.sims),
@@ -271,6 +287,9 @@ function ownedEntities(nodes: readonly CanvasNode[]): Set<string> {
         break;
       case 'simViewport':
         owned.add(`sim:${node.simId}`);
+        break;
+      case 'cloth':
+        owned.add(`cloth:${node.clothId}`);
         break;
       default:
         break;
@@ -328,6 +347,18 @@ export function pasteNodes(
   const simIds = new Map(
     payload.sims.map((s) => [s.id, resolve('sim', s.id, project.sims.some((x) => x.id === s.id))])
   );
+  const clothIds = new Map<string, string>();
+  for (const cloth of payload.cloths ?? []) {
+    const ownedByNode = owned.has(`cloth:${cloth.id}`);
+    const exists = (project.cloths ?? []).some((entry) => entry.id === cloth.id);
+    const id = ownedByNode || !exists ? opts.newId('cloth') : cloth.id;
+    clothIds.set(cloth.id, id);
+    if (id === cloth.id) continue;
+    const copy = structuredClone(cloth);
+    copy.id = id;
+    if (ownedByNode) copy.name = `${cloth.name} copy`;
+    project.cloths = [...(project.cloths ?? []), copy];
+  }
   const pieceIds = new Map<string, string>();
   const pointIds = new Map<string, string>();
 
@@ -335,7 +366,9 @@ export function pasteNodes(
     const id = patternIds.get(pattern.id);
     // A pattern kept by reference already holds its pieces: nothing to re-mint.
     if (!id || id === pattern.id) continue;
-    project.patterns.push(remapPatternDom(pattern, id, opts.newId, pieceIds, pointIds));
+    project.patterns.push(
+      remapPatternDom(pattern, id, opts.newId, pieceIds, pointIds, clothIds)
+    );
   }
   for (const mesh of payload.meshes) {
     const id = meshIds.get(mesh.id);
@@ -405,6 +438,9 @@ export function pasteNodes(
       case 'simViewport':
         copy.simId = simIds.get(copy.simId) ?? copy.simId;
         break;
+      case 'cloth':
+        copy.clothId = clothIds.get(copy.clothId) ?? copy.clothId;
+        break;
       default:
         break;
     }
@@ -425,7 +461,8 @@ function remapPatternDom(
   id: string,
   newId: (prefix: string) => string,
   pieceIds: Map<string, string>,
-  pointIds: Map<string, string>
+  pointIds: Map<string, string>,
+  clothIds: Map<string, string> = new Map()
 ): PatternDocument {
   const copy = structuredClone(pattern);
   copy.id = id;
@@ -447,6 +484,13 @@ function remapPatternDom(
   if (copy.images) {
     // Reference images travel with the pattern for the same reason.
     copy.images = copy.images.map((image) => ({ ...image, id: newId('img') }));
+  }
+  if (copy.clothFragments) {
+    copy.clothFragments = copy.clothFragments.map((fragment) => ({
+      ...fragment,
+      id: newId('cloth-fragment'),
+      clothId: clothIds.get(fragment.clothId) ?? fragment.clothId,
+    }));
   }
   if (copy.blocks) {
     copy.blocks = copy.blocks.map((instance) => ({

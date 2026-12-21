@@ -45,6 +45,7 @@ import { ViewportShadingControl } from './ViewportShadingControl';
 import type { Environment } from '../render/environment';
 import type { MaterialLibrary } from '../render/materials';
 import type { FabricLibrary } from '../fabrics/library';
+import type { ClothAsset } from '../project/types';
 import { renderFabricMenu } from '../fabrics/palette';
 import { fabricModeOf } from '../pattern/fabricRegions';
 import {
@@ -108,6 +109,8 @@ export type Transform3dRuntimeOptions = {
   materials?: MaterialLibrary | null;
   /** Studio fabric library, for per-piece materials and the Fabric tool. */
   fabrics?: FabricLibrary | null;
+  /** The project's cloth assets, for per-piece custom albedo textures. */
+  getCloths?: () => readonly ClothAsset[] | null;
   /** Give these pieces one fabric variant (null clears it). */
   onAssignFabric?: (pieceIds: string[], fabricId: string | null) => void;
 };
@@ -509,10 +512,8 @@ export class Transform3dRuntime {
       this.materialsUnsubscribe = materials.onChange(() => this.invalidate());
     }
     const fabrics = this.options.fabrics ?? null;
-    if (fabrics) {
-      renderer.attachFabrics(fabrics);
-      this.syncFabricAssignments();
-    }
+    if (fabrics) renderer.attachFabrics(fabrics);
+    this.syncFabricAssignments();
     const environment = this.options.environment ?? null;
     if (environment) {
       renderer.attachEnvironment(environment);
@@ -669,12 +670,20 @@ export class Transform3dRuntime {
   private syncFabricAssignments(): void {
     if (!this.renderer) return;
     const assignments = new Map<string, string>();
+    const cloths = this.options.getCloths?.() ?? [];
+    const clothIds = new Set(cloths.map((cloth) => cloth.id));
+    const clothAssignments = new Map<string, string>();
     for (const piece of this.pattern?.pieces ?? []) {
       if (piece.fabricId) assignments.set(piece.id, piece.fabricId);
+      if (piece.clothId && clothIds.has(piece.clothId)) {
+        clothAssignments.set(piece.id, piece.clothId);
+      }
     }
     const fabrics = this.options.fabrics ?? null;
     if (fabrics) this.renderer.attachFabrics(fabrics);
+    this.renderer.attachCloths(cloths);
     this.renderer.setFabricAssignments(assignments);
+    this.renderer.setClothAssignments(clothAssignments);
   }
 
   /** Sheer fabric opacity, per piece, for the cloth's alpha buffer. */

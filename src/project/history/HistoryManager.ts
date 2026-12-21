@@ -6,6 +6,7 @@ export const UNDO_LIMIT = 15;
 /** Sidecar heavy payloads keyed by history entry index. */
 export type HeavySidecar = {
   imageSrcByNodeId: Map<string, string>;
+  clothImageByClothId: Map<string, string>;
   poseBySimId: Map<string, NonNullable<ProjectDocument['sims'][0]['pose']>>;
   poseByTransformId: Map<string, NonNullable<ProjectDocument['transforms'][0]['pose']>>;
   pieceTransformsByTransformId: Map<
@@ -18,6 +19,7 @@ export type HeavySidecar = {
 export function extractHeavy(project: ProjectDocument): HeavySidecar {
   const sidecar: HeavySidecar = {
     imageSrcByNodeId: new Map(),
+    clothImageByClothId: new Map(),
     poseBySimId: new Map(),
     poseByTransformId: new Map(),
     pieceTransformsByTransformId: new Map(),
@@ -25,6 +27,9 @@ export function extractHeavy(project: ProjectDocument): HeavySidecar {
   };
   for (const node of project.canvas.nodes) {
     if (node.type === 'image' && node.src) sidecar.imageSrcByNodeId.set(node.id, node.src);
+  }
+  for (const cloth of project.cloths ?? []) {
+    if (cloth.albedoImage) sidecar.clothImageByClothId.set(cloth.id, cloth.albedoImage);
   }
   for (const sim of project.sims) {
     if (sim.pose) sidecar.poseBySimId.set(sim.id, sim.pose);
@@ -49,6 +54,7 @@ export function stripHeavy(project: ProjectDocument): ProjectDocument {
   for (const node of clone.canvas.nodes) {
     if (node.type === 'image') node.src = '';
   }
+  for (const cloth of clone.cloths ?? []) delete cloth.albedoImage;
   for (const sim of clone.sims) sim.pose = null;
   for (const transform of clone.transforms) transform.pose = null;
   for (const mesh of clone.meshes) mesh.geometry = null;
@@ -62,6 +68,10 @@ export function mergeHeavy(project: ProjectDocument, sidecar: HeavySidecar): Pro
       const src = sidecar.imageSrcByNodeId.get(node.id);
       if (src) node.src = src;
     }
+  }
+  for (const cloth of merged.cloths ?? []) {
+    const image = sidecar.clothImageByClothId.get(cloth.id);
+    if (image) cloth.albedoImage = image;
   }
   for (const sim of merged.sims) {
     const pose = sidecar.poseBySimId.get(sim.id);

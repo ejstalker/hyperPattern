@@ -388,6 +388,7 @@ export function carryAttributesThroughSplit(
     // A cut child keeps sampling the part of the image its half used to show.
     child.uv = splitPieceUv(parent, child);
     child.fabricId = parent.fabricId;
+    child.clothId = parent.clothId;
     const attrs: PieceAttributes = {};
     const pieceBag = cleanBag(parent.attributes?.piece);
     if (pieceBag) attrs.piece = { ...pieceBag };

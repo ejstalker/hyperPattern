@@ -949,6 +949,7 @@ function clonePiece(piece: PatternPiece): PatternPiece {
   if (piece.attributes) copy.attributes = structuredClone(piece.attributes);
   if (piece.uv) copy.uv = { ...piece.uv };
   if (piece.fabricId) copy.fabricId = piece.fabricId;
+  if (piece.clothId) copy.clothId = piece.clothId;
   return copy;
 }
 

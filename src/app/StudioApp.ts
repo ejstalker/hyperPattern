@@ -33,6 +33,8 @@ import type {
   BezierPoint,
   BlockInstance,
   CanvasNode,
+  ClothAsset,
+  ClothNode,
   ImageNode,
   MeshDocument,
   MeshFrameNode,
@@ -116,7 +118,27 @@ import {
 } from './AvatarModal';
 import { AvatarPreview } from '../avatar/AvatarPreview';
 import { FabricsModal } from './FabricsModal';
+import { ClothsModal, type ClothPatch } from './ClothsModal';
+import { ClothShapeEditor } from './ClothShapeEditor';
 import { loadFabricLibrary, type FabricLibrary, type FabricVariant } from '../fabrics/library';
+import {
+  clothColorHex,
+  clothFabricLabel,
+  clothSize,
+  createClothAsset,
+  normalizeClothShape,
+  resolveClothMaterial,
+  resizeClothShape,
+} from '../cloth/cloth';
+import { clothPreviewSvg } from '../cloth/preview';
+import { imageFileToDataUrl } from '../render/imageDataUrl';
+import {
+  FABRIC_REGION_MIN_OVERLAP,
+  applyFabricRegions,
+  clothFragmentOverlap,
+  fabricAssignmentForPiece,
+} from '../pattern/fabricRegions';
+import { formatLength } from '../project/types';
 import { FabricPreview, type FabricPreviewHandle } from '../fabrics/FabricPreview';
 import { buildMeasurementRulers } from '../avatar/rulerOverlay';
 import { cachedMeasurementLibrary, loadMeasurementLibrary } from '../persistence/measurementLibrary';
@@ -761,6 +783,10 @@ export class StudioApp {
   /** Avatar editor dialog, when open. */
   private avatarModal: AvatarModal | null = null;
   private fabricsModal: FabricsModal | null = null;
+  /** The project's cloth manager, when open. */
+  private clothsModal: ClothsModal | null = null;
+  /** Inline polygon editor mounted in the expanded cloth node's preview. */
+  private clothShapeEditor: ClothShapeEditor | null = null;
   /** The studio's fabrics: global, beside the scene materials. */
   private fabrics: FabricLibrary = loadFabricLibrary();
   private fabricPhysicsRevision = this.fabrics.physicsRevision;
@@ -1181,6 +1207,8 @@ export class StudioApp {
             return `${n.id}:sim:${n.simId}`;
           case 'image':
             return `${n.id}:image:${n.assetId ?? ''}`;
+          case 'cloth':
+            return `${n.id}:cloth:${n.clothId}`;
           case 'text':
             return `${n.id}:text`;
         }
@@ -1189,6 +1217,7 @@ export class StudioApp {
     return [
       nodes,
       project.patterns.map((p) => p.id).sort().join(','),
+      (project.cloths ?? []).map((c) => c.id).sort().join(','),
       project.meshes.map((m) => m.id).sort().join(','),
       project.transforms.map((t) => t.id).sort().join(','),
       project.sims.map((s) => s.id).sort().join(','),
@@ -1227,6 +1256,10 @@ export class StudioApp {
         const el = this.findNodeEl(node.id);
         const img = el?.querySelector('img') as HTMLImageElement | null;
         if (img && node.src && img.src !== node.src) this.refreshImageElement(node);
+        continue;
+      }
+      if (node.type === 'cloth') {
+        this.syncClothNode(node);
         continue;
       }
       if (node.type === 'text') {
@@ -1881,6 +1914,9 @@ export class StudioApp {
     const fabrics = this.fabricsModal;
     this.fabricsModal = null;
     fabrics?.close();
+    const cloths = this.clothsModal;
+    this.clothsModal = null;
+    cloths?.close();
     this.modalRoot.hidden = true;
     this.modalRoot.innerHTML = '';
     this.avatarPreview?.destroy();
@@ -1938,6 +1974,313 @@ export class StudioApp {
     modal.open(this.fabrics);
   }
 
+  /** The project's cloth manager: per-project shaped cloth assets. */
+  private openClothsEditor(clothId?: string | null): void {
+    if (this.clothsModal) {
+      this.clothsModal.open(clothId);
+      return;
+    }
+    this.modalRoot.hidden = false;
+    const modal = new ClothsModal(this.modalRoot, {
+      onClose: () => {
+        this.clothsModal = null;
+        this.closeModal();
+      },
+      getCloths: () => this.project.cloths ?? [],
+      getFabrics: () => this.fabrics,
+      onEditStart: () => this.pushUndo(),
+      onAdd: () => this.addClothAsset(),
+      onDuplicate: (id) => this.duplicateClothAsset(id),
+      onRemove: (id) => this.removeClothAsset(id),
+      onUpdate: (id, patch) => this.updateClothAsset(id, patch),
+      onPlace: (id) => {
+        this.placeClothNode(id);
+      },
+    });
+    this.clothsModal = modal;
+    modal.open(clothId);
+  }
+
+  private clothNodeSize(cloth: ClothAsset): { width: number; height: number } {
+    const size = clothSize(cloth);
+    const scale = Math.min(
+      180 / Math.max(1, size.widthCm),
+      150 / Math.max(1, size.heightCm)
+    );
+    return {
+      width: Math.max(100, Math.round(size.widthCm * scale)),
+      height: Math.max(80, Math.round(size.heightCm * scale)),
+    };
+  }
+
+  /** Preview a cloth on its canvas node: colour, texture, shape and dimensions. */
+  private syncClothNode(node: ClothNode, elOverride?: HTMLElement | null): void {
+    const el = elOverride ?? this.findNodeEl(node.id);
+    if (!el) return;
+    const cloth = (this.project.cloths ?? []).find((entry) => entry.id === node.clothId) ?? null;
+    const title = el.querySelector(':scope > .node-chrome .node-title') as HTMLElement | null;
+    if (title) title.textContent = cloth?.name ?? 'Cloth';
+    const preview = el.querySelector('[data-cloth-preview]') as HTMLElement | null;
+    const sizeEl = el.querySelector('[data-cloth-size]') as HTMLElement | null;
+    const fabricEl = el.querySelector('[data-cloth-fabric]') as HTMLElement | null;
+    el.classList.toggle('is-missing-cloth', !cloth);
+    if (!cloth) {
+      if (preview) {
+        if (this.clothShapeEditor?.isMountedIn(preview)) this.clothShapeEditor.detach();
+        preview.classList.remove('is-cloth-editing');
+        preview.innerHTML =
+          '<div class="cloth-node-missing"><strong>Cloth missing</strong><span>The cloth asset for this node is no longer in the project.</span></div>';
+      }
+      if (sizeEl) sizeEl.textContent = '';
+      if (fabricEl) fabricEl.textContent = '';
+      return;
+    }
+    if (preview) {
+      const expanded = this.expandedNodeId === node.id && el.classList.contains('is-expanded');
+      if (expanded) {
+        this.ensureClothShapeEditor().mount(preview, cloth);
+      } else {
+        if (this.clothShapeEditor?.isMountedIn(preview)) this.clothShapeEditor.detach();
+        preview.classList.remove('is-cloth-editing');
+        preview.innerHTML = clothPreviewSvg(cloth, this.fabrics, {
+          showBounds: true,
+          unit: this.project.displayUnit,
+        });
+      }
+    }
+    const size = clothSize(cloth);
+    if (sizeEl) {
+      sizeEl.textContent = `${formatLength(size.widthCm, this.project.displayUnit, 1)} × ${formatLength(
+        size.heightCm,
+        this.project.displayUnit,
+        1
+      )}`;
+    }
+    if (fabricEl) fabricEl.textContent = clothFabricLabel(cloth, this.fabrics);
+  }
+
+  private createClothNode(cloth: ClothAsset, opts: { select?: boolean } = {}): ClothNode {
+    const size = this.clothNodeSize(cloth);
+    const anchor = this.boardPointFromClient();
+    const count = this.project.canvas.nodes.filter((node) => node.type === 'cloth').length;
+    const offset = (count % 8) * 18;
+    const node: ClothNode = {
+      type: 'cloth',
+      id: uid('node'),
+      clothId: cloth.id,
+      x: Math.round(anchor.x - size.width / 2 + offset),
+      y: Math.round(anchor.y - size.height / 2 + offset),
+      width: size.width,
+      height: size.height,
+      zIndex: topNodeZ(this.project.canvas.nodes) + 1,
+    };
+    this.project.canvas.nodes.push(node);
+    this.mountNode(node);
+    this.layoutNodes();
+    this.drawWires();
+    if (opts.select) this.selectNodes([node.id]);
+    this.markDirty();
+    return node;
+  }
+
+  private placeClothNode(
+    clothId: string,
+    opts: { select?: boolean } = { select: true }
+  ): ClothNode | null {
+    const cloth = (this.project.cloths ?? []).find((entry) => entry.id === clothId);
+    if (!cloth) return null;
+    const existing = this.project.canvas.nodes.find(
+      (node): node is ClothNode => node.type === 'cloth' && node.clothId === clothId
+    );
+    if (existing) {
+      if (opts.select !== false) this.selectNodes([existing.id]);
+      this.setStatus(`Cloth “${cloth.name}” is on the canvas`);
+      return existing;
+    }
+    const node = this.createClothNode(cloth, opts);
+    this.setStatus(`Placed cloth “${cloth.name}” on the canvas`);
+    return node;
+  }
+
+  private addClothAsset(): ClothAsset | null {
+    this.pushUndo();
+    const count = (this.project.cloths ?? []).length;
+    const fabricId = this.fabrics.variants[0]?.id ?? null;
+    const cloth = createClothAsset(`Cloth ${count + 1}`, { fabricId });
+    this.project.cloths = [...(this.project.cloths ?? []), cloth];
+    this.createClothNode(cloth, { select: false });
+    this.setStatus(`Added cloth “${cloth.name}”`);
+    return cloth;
+  }
+
+  private duplicateClothAsset(id: string): ClothAsset | null {
+    const source = (this.project.cloths ?? []).find((entry) => entry.id === id);
+    if (!source) return null;
+    this.pushUndo();
+    const copy = structuredClone(source);
+    copy.id = uid('cloth');
+    copy.name = `${source.name} copy`;
+    this.project.cloths = [...(this.project.cloths ?? []), copy];
+    this.createClothNode(copy, { select: false });
+    this.setStatus(`Duplicated cloth “${source.name}”`);
+    return copy;
+  }
+
+  private removeClothAsset(id: string): void {
+    const cloths = this.project.cloths ?? [];
+    const cloth = cloths.find((entry) => entry.id === id);
+    if (!cloth) return;
+    this.pushUndo();
+    const remaining = cloths.filter((entry) => entry.id !== id);
+    this.project.cloths = remaining;
+    const removedNodes = new Set<string>();
+    this.project.canvas.nodes = this.project.canvas.nodes.filter((node) => {
+      if (node.type === 'cloth' && node.clothId === id) {
+        removedNodes.add(node.id);
+        this.boardChrome.delete(node.id);
+        return false;
+      }
+      return true;
+    });
+    for (const pattern of this.project.patterns) {
+      const fragments = pattern.clothFragments ?? [];
+      const removed = fragments.filter((fragment) => fragment.clothId === id);
+      if (removed.length === 0) continue;
+      const painted = new Set<string>();
+      for (const fragment of removed) {
+        for (const piece of pattern.pieces) {
+          if (clothFragmentOverlap(piece, fragment, cloth) >= FABRIC_REGION_MIN_OVERLAP) {
+            painted.add(piece.id);
+          }
+        }
+      }
+      pattern.clothFragments = fragments.filter((fragment) => fragment.clothId !== id);
+      applyFabricRegions(pattern, remaining);
+      for (const pieceId of painted) {
+        const piece = pattern.pieces.find((entry) => entry.id === pieceId);
+        if (!piece) continue;
+        if (fabricAssignmentForPiece(piece, pattern, remaining)) continue;
+        delete piece.fabricId;
+        delete piece.clothId;
+      }
+    }
+    this.selectedNodeIds = this.selectedNodeIds.filter((nodeId) => !removedNodes.has(nodeId));
+    this.selectedNodeId = this.selectedNodeIds[this.selectedNodeIds.length - 1] ?? null;
+    this.renderAll();
+    this.refreshClothsEverywhere(true);
+    void this.initGpuAndSims();
+    this.setStatus(`Deleted cloth “${cloth.name}”`);
+  }
+
+  private updateClothAsset(id: string, patch: ClothPatch): void {
+    const cloth = (this.project.cloths ?? []).find((entry) => entry.id === id);
+    if (!cloth) return;
+    const previous = structuredClone(cloth);
+    const paintedByPattern = new Map<string, Set<string>>();
+    for (const pattern of this.project.patterns) {
+      const fragments = (pattern.clothFragments ?? []).filter(
+        (fragment) => fragment.clothId === id
+      );
+      if (fragments.length === 0) continue;
+      const painted = new Set<string>();
+      for (const fragment of fragments) {
+        for (const piece of pattern.pieces) {
+          if (clothFragmentOverlap(piece, fragment, previous) >= FABRIC_REGION_MIN_OVERLAP) {
+            painted.add(piece.id);
+          }
+        }
+      }
+      paintedByPattern.set(pattern.id, painted);
+    }
+
+    if (patch.name !== undefined) cloth.name = patch.name.trim() || cloth.name;
+    if (patch.fabricId !== undefined) cloth.fabricId = patch.fabricId;
+    if (patch.albedoImage !== undefined) {
+      if (patch.albedoImage) cloth.albedoImage = patch.albedoImage;
+      else delete cloth.albedoImage;
+    }
+    if (patch.albedoImageName !== undefined) {
+      if (patch.albedoImageName) cloth.albedoImageName = patch.albedoImageName;
+      else delete cloth.albedoImageName;
+    }
+    if (patch.shape !== undefined) cloth.shape = normalizeClothShape(patch.shape, cloth.shape);
+
+    const cloths = this.project.cloths ?? [];
+    for (const pattern of this.project.patterns) {
+      const painted = paintedByPattern.get(pattern.id);
+      if (!painted && patch.fabricId === undefined && patch.shape === undefined) continue;
+      applyFabricRegions(pattern, cloths);
+      if (!painted) continue;
+      for (const pieceId of painted) {
+        const piece = pattern.pieces.find((entry) => entry.id === pieceId);
+        if (!piece) continue;
+        if (fabricAssignmentForPiece(piece, pattern, cloths)) continue;
+        delete piece.fabricId;
+        delete piece.clothId;
+      }
+    }
+    this.refreshClothsEverywhere(true);
+  }
+
+  private ensureClothShapeEditor(): ClothShapeEditor {
+    if (!this.clothShapeEditor) {
+      this.clothShapeEditor = new ClothShapeEditor({
+        getFabrics: () => this.fabrics,
+        getUnit: () => this.project.displayUnit,
+        onEditStart: () => this.pushUndo(),
+        onShapeChange: (clothId, shape) => {
+          this.updateClothAsset(clothId, { shape });
+        },
+      });
+    }
+    return this.clothShapeEditor;
+  }
+
+  private pickClothTexture(clothId: string): void {
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = 'image/*';
+    input.hidden = true;
+    document.body.appendChild(input);
+    input.addEventListener('cancel', () => input.remove());
+    input.addEventListener('change', () => {
+      const file = input.files?.[0];
+      input.remove();
+      if (!file) return;
+      void imageFileToDataUrl(file)
+        .then((url) => {
+          this.pushUndo();
+          this.updateClothAsset(clothId, { albedoImage: url, albedoImageName: file.name });
+          this.setStatus(`Texture applied to cloth · ${file.name}`);
+        })
+        .catch(() => {
+          this.setStatus('Could not read that image');
+        });
+    });
+    input.click();
+  }
+
+  private refreshClothSurfaces(): void {
+    for (const node of this.project.canvas.nodes) {
+      if (node.type === 'cloth') this.syncClothNode(node);
+    }
+    this.canvasEditor?.refreshFabricPalette();
+    this.canvasEditor?.refresh();
+    for (const editor of this.editors.values()) {
+      editor.refreshFabricPalette();
+      editor.refresh();
+    }
+    const selected = this.selectedNodeId ? this.canvasNode(this.selectedNodeId) : undefined;
+    if (selected?.type === 'cloth') this.renderInspector();
+  }
+
+  private refreshClothsEverywhere(applyPhysics = true): void {
+    this.refreshClothSurfaces();
+    for (const runtime of this.simRuntimes.values()) runtime.refreshFabrics(applyPhysics);
+    for (const runtime of this.transformRuntimes.values()) runtime.refreshFabrics(applyPhysics);
+    this.markDirty();
+  }
+
   /** WebGPU and the shared HDRI, starting them on first use if necessary. */
   private async ensureGpuEnvironment(): Promise<{
     device: GPUDevice;
@@ -1987,10 +2330,13 @@ export class StudioApp {
    */
   private assignFabricToPieces(pieceIds: string[], fabricId: string | null): void {
     const wanted = new Set(pieceIds);
-    const targets: Array<{ piece: { fabricId?: string } }> = [];
+    const targets: Array<{ piece: { fabricId?: string; clothId?: string } }> = [];
     for (const pattern of this.project.patterns) {
       for (const piece of pattern.pieces) {
-        if (wanted.has(piece.id) && (piece.fabricId ?? null) !== fabricId) {
+        if (
+          wanted.has(piece.id) &&
+          ((piece.fabricId ?? null) !== fabricId || piece.clothId)
+        ) {
           targets.push({ piece });
         }
       }
@@ -2000,6 +2346,7 @@ export class StudioApp {
     for (const { piece } of targets) {
       if (fabricId) piece.fabricId = fabricId;
       else delete piece.fabricId;
+      delete piece.clothId;
     }
     this.markDirty();
     this.refreshFabricsEverywhere();
@@ -2042,9 +2389,20 @@ export class StudioApp {
         }
       }
     }
-    if (pruned) this.markDirty();
-    this.canvasEditor?.refreshFabricPalette();
-    for (const editor of this.editors.values()) editor.refreshFabricPalette();
+    for (const cloth of this.project.cloths ?? []) {
+      if (cloth.fabricId && !this.fabrics.hasVariant(cloth.fabricId)) {
+        cloth.fabricId = null;
+        pruned = true;
+      }
+    }
+    if (pruned) {
+      for (const pattern of this.project.patterns) {
+        applyFabricRegions(pattern, this.project.cloths ?? []);
+      }
+      this.markDirty();
+    }
+    this.refreshClothSurfaces();
+    this.clothsModal?.refresh();
     for (const runtime of this.simRuntimes.values()) runtime.refreshFabrics(applyPhysics);
     for (const runtime of this.transformRuntimes.values()) runtime.refreshFabrics(applyPhysics);
   }
@@ -2565,6 +2923,7 @@ export class StudioApp {
         <div class="app-menu-sep"></div>
         <button type="button" data-act="avatars" role="menuitem">Avatars…</button>
         <button type="button" data-act="fabrics" role="menuitem">Fabrics…</button>
+        <button type="button" data-act="cloth" role="menuitem">Cloth…</button>
         <div class="app-menu-sep"></div>
         <span class="app-menu-label">Display units</span>
         <button type="button" data-unit="cm" role="menuitemradio">Centimetres<span class="app-menu-key">cm</span></button>
@@ -2778,6 +3137,9 @@ export class StudioApp {
       case 'fabrics':
         this.openFabricsEditor();
         break;
+      case 'cloth':
+        this.openClothsEditor();
+        break;
     }
   }
 
@@ -2829,6 +3191,11 @@ export class StudioApp {
           ? '<button type="button" role="menuitem" data-node-act="rasterize">Rasterize to pieces</button>'
           : ''
       }
+      ${
+        node.type === 'cloth'
+          ? '<button type="button" role="menuitem" data-node-act="cloth-edit">Edit cloth…</button>'
+          : ''
+      }
       <button type="button" role="menuitem" data-node-act="copy">Copy<span class="app-menu-key">⌘C</span></button>
       <button type="button" role="menuitem" data-node-act="duplicate">Duplicate ${
         many ? `${count} nodes` : 'node'
@@ -2851,6 +3218,8 @@ export class StudioApp {
       this.closeNodeMenu();
       if (act === 'rasterize' && node.type === 'text') {
         this.rasterizeTextNode(node);
+      } else if (act === 'cloth-edit' && node.type === 'cloth') {
+        this.openClothsEditor(node.clothId);
       } else if (act === 'copy') {
         this.copySelection();
       } else if (act === 'duplicate') {
@@ -2875,6 +3244,7 @@ export class StudioApp {
       <button type="button" role="menuitem" data-board-act="text">Text</button>
       <button type="button" role="menuitem" data-board-act="group">Group</button>
       <button type="button" role="menuitem" data-board-act="image">Image reference…</button>
+      <button type="button" role="menuitem" data-board-act="cloth">Cloth…</button>
       <div class="app-menu-sep"></div>
       <button type="button" role="menuitem" data-board-act="paste"${
         getClipboard() ? '' : ' disabled'
@@ -2910,6 +3280,8 @@ export class StudioApp {
       } else if (act === 'image') {
         // The picker writes into the same input paste and drop use.
         this.imageFileInput.click();
+      } else if (act === 'cloth') {
+        this.openClothsEditor();
       } else if (act === 'paste') {
         this.pasteClipboard({ clientX, clientY });
       }
@@ -3370,6 +3742,8 @@ export class StudioApp {
       canPlaceObject: (kind) => kind !== 'image',
       onPiecesDropped: (drop) => this.handOverDroppedPieces(null, drop),
       getFabrics: () => this.fabrics,
+      getCloths: () => this.project.cloths ?? [],
+      onManageCloths: () => this.openClothsEditor(),
       onAssignFabric: (pieceIds, fabricId) => this.assignFabricToPieces(pieceIds, fabricId),
       onFabricChange: () => this.fabricLayoutChanged(),
     });
@@ -3709,6 +4083,7 @@ export class StudioApp {
     this.expandPlaceholder = placeholder;
     this.expandOverlay = overlay;
     this.selectNodes([nodeId]);
+    if (node.type === 'cloth') this.syncClothNode(node, el);
     this.dockInspectorToFullscreen();
     this.syncFullscreenTabs(el, nodeId);
     this.layoutNodes();
@@ -3767,6 +4142,7 @@ export class StudioApp {
     this.expandedNodeId = null;
     this.expandPlaceholder = null;
     this.expandOverlay = null;
+    if (node?.type === 'cloth' && el) this.syncClothNode(node, el);
     this.layoutNodes();
     if (node?.type === 'patternFrame') this.syncContainer(node);
     this.drawWires();
@@ -3872,6 +4248,8 @@ export class StudioApp {
     this.expandOverlay.appendChild(nextEl);
     this.expandedNodeId = nextId;
     this.selectNodes([nextId]);
+    if (prevNode.type === 'cloth') this.syncClothNode(prevNode, prevEl);
+    if (nextNode.type === 'cloth') this.syncClothNode(nextNode, nextEl);
     this.dockInspectorToFullscreen();
     this.syncFullscreenTabs(nextEl, nextId);
     this.layoutNodes();
@@ -5861,8 +6239,8 @@ export class StudioApp {
     // editor has handed the pointer over — at the canvas's coarser detail levels a
     // press there is meant to move the container. While the editor is drawing it
     // takes the press first and stops it here, so this costs an active frame
-    // nothing.
-    if (node.type === 'patternFrame') {
+    // nothing. A cloth node is dragged by its preview in the same way.
+    if (node.type === 'patternFrame' || node.type === 'cloth') {
       body.addEventListener('pointerdown', (e) => {
         if ((e.target as HTMLElement).closest('.resize-handle')) return;
         this.beginNodeDrag(node, e);
@@ -5966,6 +6344,8 @@ export class StudioApp {
         canPlaceObject: (kind) => kind === 'text' || kind === 'image' || kind === 'group',
         onTextSelectionChange: () => this.syncTextStyleBar(),
         getFabrics: () => this.fabrics,
+        getCloths: () => this.project.cloths ?? [],
+        onManageCloths: () => this.openClothsEditor(),
         onAssignFabric: (pieceIds, fabricId) => this.assignFabricToPieces(pieceIds, fabricId),
         onFabricChange: () => this.fabricLayoutChanged(),
         // Groups are drafting structure, like rulers: they are saved and listed in
@@ -6127,6 +6507,19 @@ export class StudioApp {
           { once: true }
         );
       }
+    } else if (node.type === 'cloth') {
+      const preview = document.createElement('div');
+      preview.className = 'cloth-node-preview';
+      preview.dataset.clothPreview = '';
+      const meta = document.createElement('div');
+      meta.className = 'cloth-node-meta';
+      const size = document.createElement('span');
+      size.dataset.clothSize = '';
+      const fabric = document.createElement('span');
+      fabric.className = 'cloth-node-fabric';
+      fabric.dataset.clothFabric = '';
+      meta.append(size, fabric);
+      body.append(preview, meta);
     } else if (node.type === 'group') {
       // A group is nothing but a frame: its label is mounted beside it on the
       // board (see `mountGroupLabel`), because the frame has to paint behind
@@ -6174,6 +6567,7 @@ export class StudioApp {
 
     this.mountNodePorts(el, node);
     this.board.appendChild(el);
+    if (node.type === 'cloth') this.syncClothNode(node, el);
     if (isGroup(node)) this.mountGroupLabel(node);
     this.cacheBoardZoomChrome(node.id, el);
   }
@@ -6377,6 +6771,7 @@ export class StudioApp {
           environment: this.environment,
           materials: this.materials,
           fabrics: this.fabrics,
+          getCloths: () => this.project.cloths ?? [],
           onAssignFabric: (pieceIds, fabricId) => this.assignFabricToPieces(pieceIds, fabricId),
           onSewEdges: (a, b) => this.sewEdgesFromView(this.patternForSim(sim.id), a, b),
           onReverseSeam: (seamId) => this.reverseSeamFromView(this.patternForSim(sim.id), seamId),
@@ -6466,6 +6861,7 @@ export class StudioApp {
           environment: this.environment,
           materials: this.materials,
           fabrics: this.fabrics,
+          getCloths: () => this.project.cloths ?? [],
           onAssignFabric: (pieceIds, fabricId) => this.assignFabricToPieces(pieceIds, fabricId),
           onSewEdges: (a, b) => this.sewEdgesFromView(this.patternForTransform(transform.id), a, b),
           onReverseSeam: (seamId) =>
@@ -9195,6 +9591,131 @@ export class StudioApp {
       return;
     }
 
+    if (node.type === 'cloth') {
+      const cloth = (this.project.cloths ?? []).find((entry) => entry.id === node.clothId) ?? null;
+      if (!cloth) {
+        this.inspector.innerHTML = `
+          <h3>Cloth</h3>
+          <p class="muted is-alert">This node's cloth asset is missing from the project.</p>
+          ${this.deleteButtonHtml()}
+        `;
+        this.bindDeleteButton(node.id);
+        return;
+      }
+      const size = clothSize(cloth);
+      const material = resolveClothMaterial(cloth, this.fabrics);
+      const albedo = material.albedoImage;
+      const customTexture = !!cloth.albedoImage;
+      const textureState = customTexture
+        ? 'Custom texture applied'
+        : albedo
+          ? 'Using the fabric texture'
+          : 'Using the fabric colour';
+      const textureName = customTexture
+        ? cloth.albedoImageName ?? ''
+        : albedo
+          ? material.albedoImageName ?? ''
+          : '';
+      const fabricOptions = [
+        `<option value=""${cloth.fabricId ? '' : ' selected'}>No fabric</option>`,
+        ...this.fabrics.types.map((type) => {
+          const variants = this.fabrics.variantsOf(type.id);
+          if (variants.length === 0) return '';
+          return `<optgroup label="${this.escapeHtml(type.name)}">${variants
+            .map(
+              (variant) =>
+                `<option value="${this.escapeHtml(variant.id)}"${
+                  variant.id === cloth.fabricId ? ' selected' : ''
+                }>${this.escapeHtml(variant.name)}</option>`
+            )
+            .join('')}</optgroup>`;
+        }),
+      ].join('');
+      this.inspector.innerHTML = `
+        <h3>${this.escapeHtml(cloth.name)}</h3>
+        <p class="muted">Project cloth — a shaped piece of cloth available to this project. Its polygon, fabric and albedo are shared with every container fragment that uses it.</p>
+        <label>Name <input id="clothName" value="${this.escapeHtml(cloth.name)}" /></label>
+        <label>Fabric <select id="clothFabric">${fabricOptions}</select></label>
+        <p class="muted">${this.escapeHtml(clothFabricLabel(cloth, this.fabrics))}</p>
+        <label>Width (cm)
+          <input id="clothW" type="number" min="1" step="0.5" value="${size.widthCm.toFixed(2)}" />
+        </label>
+        <label>Height (cm)
+          <input id="clothH" type="number" min="1" step="0.5" value="${size.heightCm.toFixed(2)}" />
+        </label>
+        <div class="cloth-inspector-texture" data-cloth-texture>
+          <span class="fabric-texture-label">Texture</span>
+          ${
+            albedo
+              ? `<img class="fabric-texture-thumb" src="${this.escapeHtml(albedo)}" alt="${
+                  customTexture ? 'Custom albedo texture' : 'Fabric albedo texture'
+                }" />`
+              : `<span class="cloth-texture-swatch" style="background:${clothColorHex(
+                  cloth,
+                  this.fabrics
+                )}"></span>`
+          }
+          <div class="cloth-texture-status">
+            <span class="cloth-texture-state${customTexture ? ' is-custom' : ''}">${this.escapeHtml(
+              textureState
+            )}</span>
+            <span class="fabric-texture-name">${this.escapeHtml(textureName)}</span>
+          </div>
+          <div class="cloth-texture-actions">
+            <button type="button" id="clothTextureLoad">${
+              customTexture ? 'Replace…' : 'Load image…'
+            }</button>
+            ${
+              customTexture
+                ? '<button type="button" id="clothTextureClear">Clear</button>'
+                : ''
+            }
+          </div>
+        </div>
+        <p class="muted cloth-shape-hint">Use Move (V) to drag points or the cloth; drag a box to select several, Shift-click to add or remove, and drag the box handles to resize. Scroll to zoom · Alt-drag or middle-drag to pan · Ctrl/Cmd-drag bypasses snapping. Add (A) inserts a point; ⌫ deletes selected points.</p>
+        ${this.deleteButtonHtml()}
+      `;
+      this.inspector.querySelector('#clothName')?.addEventListener('change', (e) => {
+        const value = (e.target as HTMLInputElement).value.trim();
+        if (!value || value === cloth.name) return;
+        this.pushUndo();
+        this.updateClothAsset(cloth.id, { name: value });
+      });
+      this.inspector.querySelector('#clothFabric')?.addEventListener('change', (e) => {
+        const value = (e.target as HTMLSelectElement).value || null;
+        if (value === (cloth.fabricId ?? null)) return;
+        this.pushUndo();
+        this.updateClothAsset(cloth.id, { fabricId: value });
+      });
+      const applyDim = (input: HTMLInputElement | null, axis: 'w' | 'h') => {
+        if (!input) return;
+        input.addEventListener('change', () => {
+          const value = Number(input.value);
+          if (!Number.isFinite(value) || value <= 0) return;
+          this.pushUndo();
+          this.updateClothAsset(cloth.id, {
+            shape: resizeClothShape(
+              cloth.shape,
+              axis === 'w' ? value : cloth.shape.bounds.widthCm,
+              axis === 'h' ? value : cloth.shape.bounds.heightCm
+            ),
+          });
+        });
+      };
+      applyDim(this.inspector.querySelector<HTMLInputElement>('#clothW'), 'w');
+      applyDim(this.inspector.querySelector<HTMLInputElement>('#clothH'), 'h');
+      this.inspector
+        .querySelector('#clothTextureLoad')
+        ?.addEventListener('click', () => this.pickClothTexture(cloth.id));
+      this.inspector.querySelector('#clothTextureClear')?.addEventListener('click', () => {
+        if (!cloth.albedoImage) return;
+        this.pushUndo();
+        this.updateClothAsset(cloth.id, { albedoImage: null, albedoImageName: null });
+      });
+      this.bindDeleteButton(node.id);
+      return;
+    }
+
     if (node.type === 'image') {
       this.inspector.innerHTML = `
         <h3>${this.escapeHtml(node.label || 'Image')}</h3>
@@ -9385,6 +9906,17 @@ export class StudioApp {
             if (mesh.patternId === patternId) mesh.geometry = null;
           }
         }
+      } else if (node.type === 'cloth') {
+        const clothId = node.clothId;
+        const stillUsedByNode = this.project.canvas.nodes.some(
+          (n) => n.type === 'cloth' && n.clothId === clothId
+        );
+        const usedByFragment = this.project.patterns.some((p) =>
+          (p.clothFragments ?? []).some((fragment) => fragment.clothId === clothId)
+        );
+        if (!stillUsedByNode && !usedByFragment) {
+          this.project.cloths = (this.project.cloths ?? []).filter((c) => c.id !== clothId);
+        }
       }
     }
 
@@ -9416,8 +9948,10 @@ export class StudioApp {
     const dx = boardX - r.startBoardX;
     const dy = boardY - r.startBoardY;
 
-    const minW = node.type === 'text' ? 120 : node.type === 'image' ? 80 : 200;
-    const minH = node.type === 'text' ? 40 : node.type === 'image' ? 60 : 160;
+    const minW =
+      node.type === 'text' ? 120 : node.type === 'image' || node.type === 'cloth' ? 80 : 200;
+    const minH =
+      node.type === 'text' ? 40 : node.type === 'image' || node.type === 'cloth' ? 60 : 160;
 
     let x = r.origX;
     let y = r.origY;
@@ -9444,10 +9978,18 @@ export class StudioApp {
       h = minH;
     }
 
-    // Image refs: hold Shift to lock natural (or current) aspect ratio.
-    if (node.type === 'image' && this.resizeShiftKey) {
+    // Image refs and cloth previews: hold Shift to lock their aspect ratio.
+    if ((node.type === 'image' || node.type === 'cloth') && this.resizeShiftKey) {
+      const cloth =
+        node.type === 'cloth'
+          ? (this.project.cloths ?? []).find((entry) => entry.id === node.clothId) ?? null
+          : null;
       const aspect =
-        node.naturalAspect && node.naturalAspect > 0 ? node.naturalAspect : r.origW / Math.max(1, r.origH);
+        node.type === 'image' && node.naturalAspect && node.naturalAspect > 0
+          ? node.naturalAspect
+          : cloth && clothSize(cloth).heightCm > 0
+            ? clothSize(cloth).widthCm / clothSize(cloth).heightCm
+            : r.origW / Math.max(1, r.origH);
       const fromWidth = Math.abs(dx) >= Math.abs(dy);
       if (fromWidth) {
         h = Math.max(minH, w / aspect);
@@ -9766,6 +10308,10 @@ export class StudioApp {
       }
       case 'image':
         return node.label ?? 'Image';
+      case 'cloth': {
+        const c = (this.project.cloths ?? []).find((x) => x.id === node.clothId);
+        return c?.name ?? 'Cloth';
+      }
       case 'text':
         return this.textNodeLabel(node);
       case 'group':
@@ -9780,6 +10326,7 @@ export class StudioApp {
       case 'meshFrame':
       case 'transform3d':
       case 'simViewport':
+      case 'cloth':
       case 'text':
         return this.nodeLabel(node);
       default:
@@ -9803,6 +10350,8 @@ export class StudioApp {
         );
       case 'simViewport':
         return this.project.sims.find((entry) => entry.id === node.simId)?.name ?? null;
+      case 'cloth':
+        return (this.project.cloths ?? []).find((entry) => entry.id === node.clothId)?.name ?? null;
       default:
         return null;
     }
@@ -9836,6 +10385,11 @@ export class StudioApp {
       case 'simViewport': {
         const sim = this.project.sims.find((entry) => entry.id === node.simId);
         if (sim) sim.name = name;
+        break;
+      }
+      case 'cloth': {
+        const cloth = (this.project.cloths ?? []).find((entry) => entry.id === node.clothId);
+        if (cloth) cloth.name = name;
         break;
       }
       default:
@@ -9886,7 +10440,7 @@ export class StudioApp {
     const ox = opts.offsetX ?? 32;
     const oy = opts.offsetY ?? 32;
     const zIndex = this.project.canvas.nodes.length + 1;
-    const linked = (kind: 'pattern' | 'mesh' | 'transform' | 'sim', id: string) =>
+    const linked = (kind: 'pattern' | 'mesh' | 'transform' | 'sim' | 'cloth', id: string) =>
       opts.links?.[kind].get(id) ?? id;
     let needsGpu = false;
     let node: CanvasNode;
@@ -10010,6 +10564,25 @@ export class StudioApp {
           zIndex,
         };
         needsGpu = true;
+        break;
+      }
+      case 'cloth': {
+        const cloth = (this.project.cloths ?? []).find((entry) => entry.id === src.clothId);
+        if (!cloth) return null;
+        const copy = structuredClone(cloth);
+        copy.id = linked('cloth', cloth.id);
+        copy.name = `${cloth.name} copy`;
+        this.project.cloths = [...(this.project.cloths ?? []), copy];
+        node = {
+          type: 'cloth',
+          id: uid('node'),
+          clothId: copy.id,
+          x: src.x + ox,
+          y: src.y + oy,
+          width: src.width,
+          height: src.height,
+          zIndex,
+        };
         break;
       }
       case 'image': {
@@ -10148,6 +10721,10 @@ export class StudioApp {
             }
           : undefined,
         seamAllowance: remapSeamAllowance(piece.seamAllowance, pointIdMap),
+        uv: piece.uv ? { ...piece.uv } : undefined,
+        fabricId: piece.fabricId,
+        clothId: piece.clothId,
+        attributes: piece.attributes ? structuredClone(piece.attributes) : undefined,
       };
     });
     const remapEdge = (edge: PatternDocument['seams'][number]['a']) => ({
@@ -10168,6 +10745,15 @@ export class StudioApp {
         restGapCm: seam.restGapCm,
       })),
       rulers: src.rulers ? structuredClone(src.rulers) : undefined,
+      uvMode: src.uvMode,
+      uvSharedBox: src.uvSharedBox ? { ...src.uvSharedBox } : undefined,
+      fabricMode: src.fabricMode,
+      fabricRegions: src.fabricRegions?.length
+        ? src.fabricRegions.map((region) => ({ ...region, id: uid('fabric-region') }))
+        : undefined,
+      clothFragments: src.clothFragments?.length
+        ? src.clothFragments.map((fragment) => ({ ...fragment, id: uid('cloth-fragment') }))
+        : undefined,
       // Notes are the pattern's own writing, so a copy of the pattern carries
       // them, each one re-minted so the two documents never share an id.
       texts: src.texts?.length

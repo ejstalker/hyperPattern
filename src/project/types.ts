@@ -121,6 +121,12 @@ export type PatternPiece = {
    */
   fabricId?: string;
   /**
+   * The project cloth this piece was cut from, when a cloth fragment assigned
+   * it (see `ClothAsset`). The cloth supplies a custom albedo texture; its
+   * fabric still supplies the physics.
+   */
+  clothId?: string;
+  /**
    * Geometry attributes (see `src/project/attributes.ts`): named values on the
    * piece, its points and its edges. Held here so a document that never runs a
    * modifier carries none of them.
@@ -280,6 +286,53 @@ export type FabricRegion = {
   fabricId: string | null;
 };
 
+/**
+ * A polygon shape and its bounding box, in centimetres.
+ *
+ * `points` are the closed outline's vertices in the cloth's own frame; `bounds`
+ * is the axis-aligned box around them. A cloth fragment scales the shape from
+ * this box into the pattern's centimetres.
+ */
+export type ClothShape = {
+  points: Vec2[];
+  bounds: { x: number; y: number; widthCm: number; heightCm: number };
+};
+
+/**
+ * A piece of cloth available in a project: a shaped scrap cut from a fabric.
+ *
+ * It is a per-project asset, like a fabric scrap lying on the work table. The
+ * fabric variant gives it its physics and base look, and the optional albedo
+ * image replaces the variant's texture for this particular piece.
+ */
+export type ClothAsset = {
+  id: string;
+  name: string;
+  /** The studio fabric variant its physics and base look come from. */
+  fabricId: string | null;
+  /** Custom albedo image for this cloth, overriding the fabric's. */
+  albedoImage?: string;
+  albedoImageName?: string;
+  /** The polygon the cloth is cut to, with its bounding box, in centimetres. */
+  shape: ClothShape;
+};
+
+/**
+ * One cloth from the project placed over a pattern in fabric `regions` mode.
+ *
+ * Its box is in pattern centimetres, like the pieces it covers; the cloth's
+ * polygon is mapped into that box so a shaped scrap paints only where its shape
+ * lies.
+ */
+export type ClothFragment = {
+  id: string;
+  clothId: string;
+  x: number;
+  y: number;
+  widthCm: number;
+  heightCm: number;
+};
+
 export type PatternDocument = {
   id: string;
   name: string;
@@ -302,6 +355,12 @@ export type PatternDocument = {
    * A piece at least halfway inside a region wears that region's fabric.
    */
   fabricRegions?: FabricRegion[];
+  /**
+   * Cloths from the project placed over the pattern in `regions` mode (see
+   * `ClothFragment`). A piece at least halfway inside one takes its fabric and
+   * custom albedo.
+   */
+  clothFragments?: ClothFragment[];
   /** Drafting reference rulers (see `PatternRuler`). */
   rulers?: PatternRuler[];
   /**
@@ -765,6 +824,15 @@ export type ImageNode = CanvasNodeBase & {
 };
 
 /**
+ * A project cloth shown on the canvas: the node is a view of the asset stored
+ * in `ProjectDocument.cloths`, previewing its colour, texture and shape.
+ */
+export type ClothNode = CanvasNodeBase & {
+  type: 'cloth';
+  clothId: string;
+};
+
+/**
  * A text object on the canvas.
  *
  * It is a *canvas* object, not a pattern one: nothing in the pattern knows about
@@ -821,6 +889,7 @@ export type CanvasNode =
   | Transform3dNode
   | SimViewportNode
   | ImageNode
+  | ClothNode
   | TextAnnotationNode
   | GroupNode;
 
@@ -867,6 +936,8 @@ export type ProjectDocument = {
     draftScale?: number;
   };
   patterns: PatternDocument[];
+  /** Per-project cloth assets (see `ClothAsset`). Absent in older files. */
+  cloths?: ClothAsset[];
   meshes: MeshDocument[];
   transforms: Transform3dInstance[];
   sims: SimInstance[];

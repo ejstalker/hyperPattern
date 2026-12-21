@@ -3,6 +3,7 @@ import { DEFAULT_DISPLAY_UNIT } from '../project/types';
 import { clampMaxSpeed, createMeshDocument, uid } from '../project/createDefault';
 import { DEFAULT_MESH_SETTINGS, triangulatePattern } from '../mesh/triangulate';
 import { DEFAULT_CANVAS_CM_SCALE, fitContainerView } from '../project/containers';
+import { normalizeCloths, normalizeClothFragments } from '../cloth/cloth';
 /**
  * The container fields are the whole of what v3 adds, and every one of them is
  * optional, so a v2 document is a v3 document that simply has not been asked yet.
@@ -62,10 +63,16 @@ export function normalizeProject(project: ProjectDocument): ProjectDocument {
     displayUnit: project.displayUnit === 'in' || project.displayUnit === 'cm'
       ? project.displayUnit
       : DEFAULT_DISPLAY_UNIT,
+    cloths: normalizeCloths(project.cloths),
     transforms: project.transforms ?? [],
     meshTransformAssignments: project.meshTransformAssignments ?? [],
     transformSimAssignments: project.transformSimAssignments ?? [],
   };
+  for (const pattern of normalized.patterns ?? []) {
+    if (pattern.clothFragments) {
+      pattern.clothFragments = normalizeClothFragments(pattern.clothFragments);
+    }
+  }
 
   // Every document has a canvas pattern to draw on: the canvas is a surface in
   // its own right, so it can never be "the one without a pattern".
