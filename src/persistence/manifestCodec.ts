@@ -51,6 +51,14 @@ async function dataUrlToBlob(dataUrl: string): Promise<{ blob: Blob; mime: strin
   return { blob, mime: blob.type || 'application/octet-stream' };
 }
 
+async function imageSourceToBlob(src: string): Promise<{ blob: Blob; mime: string }> {
+  if (isDataUrl(src)) return dataUrlToBlob(src);
+  const res = await fetch(src);
+  if (!res.ok) throw new Error(`Could not read image source (${res.status})`);
+  const blob = await res.blob();
+  return { blob, mime: blob.type || 'application/octet-stream' };
+}
+
 function manifestNodesFromDocument(
   nodes: ProjectDocument['canvas']['nodes'],
   assetMap: Map<string, string>
@@ -84,19 +92,27 @@ export async function documentToSavePayload(
   for (const node of project.canvas.nodes) {
     if (node.type !== 'image') continue;
     const img = node as ImageNode & { assetId?: string };
-    // Only an in-memory data URL still needs writing. A blob URL means the node
-    // is already pointing at what an earlier save put in storage.
-    if (!img.src || !isDataUrl(img.src)) continue;
+    // A data URL is an in-memory image; a blob URL is the runtime handle a
+    // loaded project holds for bytes already in storage. Both need to travel
+    // when the payload leaves the database (copy, export, or first save after
+    // import), unless the store confirms this exact source is already stored.
+    if (!img.src || (!isDataUrl(img.src) && !img.src.startsWith('blob:'))) continue;
     const assetId = img.assetId ?? assetMap.get(img.src) ?? uid('asset');
     assetMap.set(img.src, assetId);
     if (stored.has(assetId) || opts.storedAssetSrc?.get(assetId) === img.src) continue;
-    const { blob, mime } = await dataUrlToBlob(img.src);
+    let blobInfo: { blob: Blob; mime: string };
+    try {
+      blobInfo = await imageSourceToBlob(img.src);
+    } catch (err) {
+      if (isDataUrl(img.src)) throw err;
+      continue;
+    }
     assets.push({
       id: assetId,
       projectId: opts.projectId,
-      mime,
-      byteLength: blob.size,
-      blob,
+      mime: blobInfo.mime,
+      byteLength: blobInfo.blob.size,
+      blob: blobInfo.blob,
       createdAt: now,
     });
     stored.add(assetId);

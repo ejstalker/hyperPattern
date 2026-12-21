@@ -47,6 +47,8 @@ export class ProjectStore {
    * this to decide what actually needs writing.
    */
   private storedAssetSrc = new Map<string, string>();
+  /** Project whose assets the two maps above describe. */
+  private assetScopeProjectId: string | null = null;
 
   async initialize(): Promise<void> {
     if (this.initialized) return;
@@ -155,6 +157,8 @@ export class ProjectStore {
       getMeshCachesForProject(id),
     ]);
 
+    this.assetIdsBySrc.clear();
+    this.storedAssetSrc.clear();
     const assets = new Map<string, Blob>();
     for (const a of assetRecords) {
       assets.set(a.id, a.blob);
@@ -174,13 +178,13 @@ export class ProjectStore {
 
     // What came back with bytes is what storage holds; an image node left with no
     // src is one whose blob is gone, and the document says so by itself.
-    this.storedAssetSrc.clear();
     for (const node of doc.canvas.nodes) {
       if (node.type !== 'image' || !node.src) continue;
       const assetId = (node as { assetId?: string }).assetId;
       if (assetId) this.storedAssetSrc.set(assetId, node.src);
     }
 
+    this.assetScopeProjectId = id;
     this.revisionByProject.set(id, meta.revision);
     return doc;
   }
@@ -209,6 +213,10 @@ export class ProjectStore {
     const nextRevision = prevRevision + 1;
 
     try {
+      if (this.assetScopeProjectId !== project.id) {
+        this.assetIdsBySrc.clear();
+        this.storedAssetSrc.clear();
+      }
       const existingAssetsBySrc = new Map(this.assetIdsBySrc);
       for (const node of project.canvas.nodes) {
         if (node.type !== 'image') continue;
@@ -264,6 +272,7 @@ export class ProjectStore {
       this.assets.retain(referencedAssets);
 
       this.revisionByProject.set(project.id, nextRevision);
+      this.assetScopeProjectId = project.id;
       await setMeta('activeProjectId', project.id);
       return { ok: true, revision: nextRevision };
     } catch (err) {
@@ -298,6 +307,7 @@ export class ProjectStore {
     this.revisionByProject.clear();
     this.assetIdsBySrc.clear();
     this.storedAssetSrc.clear();
+    this.assetScopeProjectId = null;
     this.assets.revokeAll();
   }
 

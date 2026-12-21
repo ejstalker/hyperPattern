@@ -9,7 +9,7 @@ import { DEFAULT_CANVAS_CM_SCALE } from '../project/containers';
 import { projectStore } from './ProjectStore';
 import { deleteAsset, getAssetsForProject } from './idb';
 import type { ProjectDocument } from '../project/types';
-import { exportProjectArchiveBytes, importProjectArchive } from './projectArchive';
+import { exportProjectArchiveBytes, importProjectArchive, parseArchiveBytes } from './projectArchive';
 
 /** 1x1 opaque PNG — small enough to inline, real enough to fetch as a blob. */
 const PNG_1X1 =
@@ -497,6 +497,75 @@ describe('project archive', () => {
     const imported = await importProjectArchive(bytes);
     expect(imported.id).toBe(project.id);
     expect(imported.patterns.length).toBe(project.patterns.length);
+  });
+
+  it('embeds image bytes for a project loaded from storage', async () => {
+    await projectStore.initialize();
+    const project = withReferenceImage(createSmallFixture(), PNG_1X1);
+    project.id = 'project_archive_loaded_image';
+    await projectStore.saveProject(project);
+    const loaded = await projectStore.load(project.id);
+    expect(loaded).toBeTruthy();
+    // A loaded project points at an IndexedDB blob through a runtime blob URL.
+    expect(referenceNode(loaded)?.src).toMatch(/^blob:/);
+
+    const bytes = await exportProjectArchiveBytes(loaded!);
+    const parsed = parseArchiveBytes(bytes);
+    expect(parsed.assets).toHaveLength(1);
+    expect(parsed.assets[0]!.byteLength).toBeGreaterThan(0);
+
+    const imported = await importProjectArchive(bytes);
+    expect(referenceNode(imported)?.src).toMatch(/^data:image\/png;base64,/);
+  });
+
+  it('stores image bytes carried by an imported archive', async () => {
+    await projectStore.initialize();
+    const source = withReferenceImage(createSmallFixture(), PNG_1X1);
+    source.id = 'project_archive_imported_image';
+    const bytes = await exportProjectArchiveBytes(source);
+
+    const imported = await importProjectArchive(bytes);
+    expect(referenceNode(imported)?.src).toMatch(/^data:image\/png;base64,/);
+
+    const save = await projectStore.saveProject(imported);
+    expect(save.ok).toBe(true);
+    expect(await getAssetsForProject(imported.id)).toHaveLength(1);
+
+    const loaded = await projectStore.load(imported.id);
+    expect(referenceNode(loaded)?.src).toBeTruthy();
+  });
+
+  it('embeds blob-backed pattern and cloth images in the manifest', async () => {
+    const patternUrl = URL.createObjectURL(new Blob([new Uint8Array([137, 80, 78, 71])], { type: 'image/png' }));
+    const clothUrl = URL.createObjectURL(new Blob([new Uint8Array([137, 80, 78, 71])], { type: 'image/png' }));
+    const project = createSmallFixture();
+    project.patterns[1]!.images = [
+      { id: 'img_ref', x: 0, y: 0, widthCm: 10, heightCm: 10, src: patternUrl },
+    ];
+    project.cloths = [
+      {
+        id: 'cloth_blob',
+        name: 'Blob scrap',
+        fabricId: null,
+        albedoImage: clothUrl,
+        shape: {
+          points: [
+            { x: 0, y: 0 },
+            { x: 10, y: 0 },
+            { x: 10, y: 10 },
+            { x: 0, y: 10 },
+          ],
+          bounds: { x: 0, y: 0, widthCm: 10, heightCm: 10 },
+        },
+      },
+    ];
+
+    const bytes = await exportProjectArchiveBytes(project);
+    const parsed = parseArchiveBytes(bytes);
+    expect(parsed.manifest.patterns[1]?.images?.[0]?.src).toMatch(/^data:image\/png;base64,/);
+    expect(parsed.manifest.cloths?.[0]?.albedoImage).toMatch(/^data:image\/png;base64,/);
+    URL.revokeObjectURL(patternUrl);
+    URL.revokeObjectURL(clothUrl);
   });
 });
 

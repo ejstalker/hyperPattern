@@ -5186,6 +5186,10 @@ export class StudioApp {
       stagePane: right,
       banner,
     };
+    // Splitting from a 3D stage adopts a pattern that was still a locked board
+    // frame; give its editor the expanded container mode now that it sits in the
+    // 2D pane, or its wheel/pointer input stays locked to the old frame.
+    if (patternNode.type === 'patternFrame') this.syncContainer(patternNode, patternEl);
     this.renderSplitHeader();
     this.syncSplitBanner();
     // Seed the 3D selection from whatever is picked in 2D.
@@ -5203,7 +5207,12 @@ export class StudioApp {
     if (id && this.expandPlaceholder) {
       const el = this.findNodeEl(id);
       const node = this.canvasNode(id);
-      if (el && node) this.restoreFromPane(el, node, this.expandPlaceholder);
+      if (el && node) {
+        // A 3D stage keeps the inspector docked in its expand wrapper; unwrap
+        // that before the node goes back to the board and into a split pane.
+        this.undockInspectorFromFullscreen();
+        this.restoreFromPane(el, node, this.expandPlaceholder);
+      }
     }
     this.expandedNodeId = null;
     this.expandPlaceholder = null;

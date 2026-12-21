@@ -16,13 +16,86 @@ export type ArchiveProgress = {
   total: number;
 };
 
+function isDataUrl(src: string): boolean {
+  return src.startsWith('data:');
+}
+
+async function readBlobBytes(blob: Blob): Promise<Uint8Array> {
+  if (typeof blob.arrayBuffer === 'function') return new Uint8Array(await blob.arrayBuffer());
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(new Uint8Array(reader.result as ArrayBuffer));
+    reader.onerror = () => reject(reader.error ?? new Error('Could not read image bytes'));
+    reader.readAsArrayBuffer(blob);
+  });
+}
+
+async function blobToDataUrl(blob: Blob): Promise<string> {
+  const bytes = await readBlobBytes(blob);
+  let binary = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return `data:${blob.type || 'application/octet-stream'};base64,${btoa(binary)}`;
+}
+
+async function blobUrlToDataUrl(src: string): Promise<string | null> {
+  if (isDataUrl(src) || !src.startsWith('blob:')) return null;
+  try {
+    const res = await fetch(src);
+    if (!res.ok) return null;
+    return await blobToDataUrl(await res.blob());
+  } catch {
+    return null;
+  }
+}
+
+async function embedRuntimeInlineImages(project: ProjectDocument): Promise<ProjectDocument> {
+  let changed = false;
+
+  const patterns = await Promise.all(
+    project.patterns.map(async (pattern) => {
+      if (!pattern.images?.some((image) => image.src.startsWith('blob:'))) return pattern;
+      let patternChanged = false;
+      const images = await Promise.all(
+        pattern.images.map(async (image) => {
+          const embedded = await blobUrlToDataUrl(image.src);
+          if (!embedded) return image;
+          patternChanged = true;
+          return { ...image, src: embedded };
+        })
+      );
+      if (!patternChanged) return pattern;
+      changed = true;
+      return { ...pattern, images };
+    })
+  );
+
+  const cloths = project.cloths
+    ? await Promise.all(
+        project.cloths.map(async (cloth) => {
+          if (!cloth.albedoImage) return cloth;
+          const embedded = await blobUrlToDataUrl(cloth.albedoImage);
+          if (!embedded) return cloth;
+          changed = true;
+          return { ...cloth, albedoImage: embedded };
+        })
+      )
+    : project.cloths;
+
+  if (!changed) return project;
+  return { ...project, patterns, ...(cloths ? { cloths } : {}) };
+}
+
 export async function exportProjectArchiveBytes(
   project: ProjectDocument,
   onProgress?: (p: ArchiveProgress) => void
 ): Promise<Uint8Array> {
   onProgress?.({ phase: 'pack', done: 0, total: 1 });
-  const payload = await documentToSavePayload(project, {
-    projectId: project.id,
+  const portable = await embedRuntimeInlineImages(project);
+  const payload = await documentToSavePayload(portable, {
+    projectId: portable.id,
     revision: 1,
   });
 
@@ -35,7 +108,7 @@ export async function exportProjectArchiveBytes(
   for (const asset of payload.assets) {
     i += 1;
     onProgress?.({ phase: 'pack', done: i, total });
-    const buf = new Uint8Array(await asset.blob.arrayBuffer());
+    const buf = await readBlobBytes(asset.blob);
     files[`${ASSETS_DIR}${asset.id}.bin`] = buf;
     files[`${ASSETS_DIR}${asset.id}.meta.json`] = strToU8(
       JSON.stringify({ mime: asset.mime, byteLength: asset.byteLength })
@@ -162,12 +235,16 @@ export async function importProjectArchive(bytes: Uint8Array): Promise<ProjectDo
   const assets = new Map(parsed.assets.map((a) => [a.id, a.blob]));
   const poses = new Map(parsed.poses.map((p) => [p.id, p]));
   const meshCaches = new Map(parsed.meshCaches.map((m) => [m.id, m]));
+  const dataUrls = new Map<string, string>();
+  for (const [id, blob] of assets) {
+    dataUrls.set(id, await blobToDataUrl(blob));
+  }
   return manifestToDocument(
     parsed.manifest,
     assets,
     poses,
     meshCaches,
-    (_assetId, blob) => URL.createObjectURL(blob)
+    (assetId) => dataUrls.get(assetId) ?? ''
   );
 }
 

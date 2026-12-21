@@ -5611,6 +5611,17 @@ body:has(.node-fullscreen-overlay) .text-style-bar {
   gap: 3px;
 }
 
+.measure-set-row {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.measure-set-row .measure-set-tab {
+  flex: 1;
+  min-width: 0;
+}
+
 .measure-set-tab {
   display: flex;
   flex-direction: column;
@@ -5633,6 +5644,29 @@ body:has(.node-fullscreen-overlay) .text-style-bar {
 .measure-set-tab.is-active {
   background: #3a342c;
   border-color: var(--accent);
+}
+
+.measure-set-row .measure-set-download {
+  flex: 0 0 24px;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--muted);
+  cursor: pointer;
+  font: inherit;
+  font-size: 13px;
+  line-height: 1;
+}
+
+.measure-set-row .measure-set-download:hover {
+  border-color: var(--accent);
+  color: var(--ink);
 }
 
 .measure-set-name {

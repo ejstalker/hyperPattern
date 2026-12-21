@@ -9,11 +9,18 @@ import type { Avatar, AvatarLibrary } from '../project/avatars';
 import {
   addAvatar,
   duplicateAvatar,
+  importAvatarMeasurements,
   loadAvatarLibrary,
   removeAvatar,
   setActiveAvatar,
   updateAvatar,
 } from '../persistence/avatarLibrary';
+import {
+  avatarMeasurementsFileName,
+  parseAvatarMeasurementsFile,
+  serializeAvatarMeasurements,
+} from '../project/avatarMeasurementsFile';
+import { downloadTextFile } from '../export/objExport';
 import { FIELD_DRIVERS, autoCapableFields } from '../avatar/makehuman/generate';
 import {
   collisionSummaryText,
@@ -66,6 +73,16 @@ function escapeHtml(text: string): string {
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
+}
+
+function readFileText(file: File): Promise<string> {
+  if (typeof file.text === 'function') return file.text();
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+    reader.onerror = () => reject(reader.error ?? new Error('Could not read file'));
+    reader.readAsText(file);
+  });
 }
 
 const LENGTH_UNIT = { cm: 'cm', in: 'in' } as const;
@@ -155,6 +172,7 @@ export class AvatarModal {
               <div class="measure-sets-head">
                 <span>People</span>
                 <div class="measure-sets-buttons">
+                  <button type="button" data-set-act="import" title="Import avatar measurements" aria-label="Import avatar measurements">↑</button>
                   <button type="button" data-set-act="add" title="Add an avatar" aria-label="Add an avatar">+</button>
                   <button type="button" data-set-act="duplicate" title="Duplicate this avatar" aria-label="Duplicate this avatar">⧉</button>
                   <button type="button" data-set-act="remove" class="is-danger" title="Delete this avatar" aria-label="Delete this avatar" ${
@@ -166,14 +184,21 @@ export class AvatarModal {
                 ${library.sets
                   .map(
                     (set) => `
-                  <button type="button" role="tab" class="measure-set-tab${
-                    set.id === active.id ? ' is-active' : ''
-                  }" data-set-id="${set.id}" aria-selected="${set.id === active.id}">
-                    <span class="measure-set-name">${escapeHtml(set.name)}</span>
-                    <span class="measure-set-count">${set.kind === '3d' ? '3D' : '2D'} · ${
-                      Object.keys(set.values).length
-                    }/${MEASUREMENT_FIELDS.length}</span>
-                  </button>`
+                  <div class="measure-set-row">
+                    <button type="button" role="tab" class="measure-set-tab${
+                      set.id === active.id ? ' is-active' : ''
+                    }" data-set-id="${set.id}" aria-selected="${set.id === active.id}">
+                      <span class="measure-set-name">${escapeHtml(set.name)}</span>
+                      <span class="measure-set-count">${set.kind === '3d' ? '3D' : '2D'} · ${
+                        Object.keys(set.values).length
+                      }/${MEASUREMENT_FIELDS.length}</span>
+                    </button>
+                    <button type="button" class="measure-set-download" data-set-download="${
+                      set.id
+                    }" title="Download ${escapeHtml(set.name)} measurements" aria-label="Download ${escapeHtml(
+                      set.name
+                    )} measurements">↓</button>
+                  </div>`
                   )
                   .join('')}
               </div>
@@ -414,6 +439,9 @@ export class AvatarModal {
       row.addEventListener('pointerleave', () => this.callbacks.onHighlightField?.(null));
     });
 
+    this.root.querySelector('[data-set-act="import"]')?.addEventListener('click', () => {
+      this.pickMeasurementsFile();
+    });
     this.root.querySelector('[data-set-act="add"]')?.addEventListener('click', () => {
       void addAvatar().then((library) => {
         this.library = library;
@@ -445,6 +473,13 @@ export class AvatarModal {
           this.library = library;
           this.render();
         });
+      });
+    });
+
+    this.root.querySelectorAll<HTMLButtonElement>('.measure-set-download').forEach((button) => {
+      button.addEventListener('click', () => {
+        const set = this.library?.sets.find((s) => s.id === button.dataset.setDownload);
+        if (set) this.downloadMeasurements(set);
       });
     });
 
@@ -557,6 +592,43 @@ export class AvatarModal {
     count.textContent = `${this.active?.kind === '3d' ? '3D' : '2D'} · ${Object.keys(values).length}/${
       MEASUREMENT_FIELDS.length
     }`;
+  }
+
+  private downloadMeasurements(avatar: Avatar): void {
+    downloadTextFile(
+      serializeAvatarMeasurements(avatar),
+      avatarMeasurementsFileName(avatar.name),
+      'application/json'
+    );
+  }
+
+  private pickMeasurementsFile(): void {
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = '.json,application/json';
+    input.hidden = true;
+    document.body.appendChild(input);
+    input.addEventListener('cancel', () => input.remove());
+    input.addEventListener('change', () => {
+      const file = input.files?.[0];
+      input.remove();
+      if (!file) return;
+      void this.importMeasurementsFile(file);
+    });
+    input.click();
+  }
+
+  private async importMeasurementsFile(file: File): Promise<void> {
+    try {
+      const measurements = parseAvatarMeasurementsFile(await readFileText(file));
+      await this.flush();
+      const library = await importAvatarMeasurements(measurements);
+      this.library = library;
+      this.notify();
+      this.render();
+    } catch (err) {
+      alert(`Could not import measurements: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
 
   private async handleGenerate(): Promise<void> {

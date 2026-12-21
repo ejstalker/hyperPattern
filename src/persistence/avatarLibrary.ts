@@ -6,6 +6,7 @@ import {
   type Avatar,
   type AvatarLibrary,
 } from '../project/avatars';
+import type { ImportedAvatarMeasurements } from '../project/avatarMeasurementsFile';
 
 /**
  * The avatar library lives **outside** any project: a 2D avatar is just
@@ -121,6 +122,43 @@ export async function setActiveAvatar(setId: string): Promise<AvatarLibrary> {
     await saveAvatarLibrary(library);
   }
   return library;
+}
+
+export async function importAvatarMeasurements(
+  input: ImportedAvatarMeasurements
+): Promise<AvatarLibrary> {
+  const library = await loadAvatarLibrary();
+  const name = uniqueAvatarName(library, input.name);
+  const base = newAvatar(name, input.unit);
+  const avatar = normalizeAvatarLibrary({
+    sets: [
+      {
+        ...base,
+        name,
+        unit: input.unit,
+        values: { ...input.values },
+        kind: input.kind,
+        gender: input.gender,
+        decoupled: input.decoupled,
+        updatedAt: Date.now(),
+        ...(input.manual ? { manual: [...input.manual] } : {}),
+        ...(input.sdfResolution !== undefined ? { sdfResolution: input.sdfResolution } : {}),
+      },
+    ],
+    activeId: base.id,
+  }).sets[0]!;
+  library.sets.push(avatar);
+  library.activeId = avatar.id;
+  await saveAvatarLibrary(library);
+  return library;
+}
+
+function uniqueAvatarName(library: AvatarLibrary, preferred: string): string {
+  const names = new Set(library.sets.map((set) => set.name));
+  if (!names.has(preferred)) return preferred;
+  let index = 2;
+  while (names.has(`${preferred} (${index})`)) index += 1;
+  return `${preferred} (${index})`;
 }
 
 /** A new avatar inherits the unit the others are using. */
